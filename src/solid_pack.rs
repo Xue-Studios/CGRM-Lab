@@ -83,13 +83,18 @@ impl Backpack for SolidPack {
     fn doubt(&self, command: &Value, result: &Value, question: &str) -> Option<Doubt> {
         nothing_out(&command["root"], result)
             .or_else(|| off_center(&command["root"], question))
-            .or_else(|| walls(&command["root"], question)).or_else(|| doubt(command, question)).or_else(|| through(&command["root"], question)).or_else(|| wrong_size(&command["root"], result, question))
+            .or_else(|| walls(&command["root"], question))
+            .or_else(|| doubt(command, question))
+            .or_else(|| through(&command["root"], question))
+            .or_else(|| wrong_size(&command["root"], result, question))
+            .or_else(|| assembly_contact(command, result, question))
     }
 
     fn run(&self, command: &Value) -> Result<Answer, Refusal> {
-        let refuse = |error: String| Refusal { error, usage: Some(USAGE) };
         let mut whole = with_numbers(command, TEXTS);
         long_form(&mut whole);
+        let is_assembly = whole.get("parts").is_some();
+        let refuse = |error: String| Refusal { error, usage: Some(if is_assembly { PIN.1 } else { USAGE }) };
         let mut fields = whole.as_object().cloned().ok_or_else(|| refuse("The command is not an object.".into()))?;
         fields.remove("op");
         let mut warnings = Vec::new();
@@ -97,7 +102,14 @@ impl Backpack for SolidPack {
             fields.insert("resolution".into(), json!(FINEST_ASSEMBLY));
             warnings.push(Warning { key: "solid_grid", text: format!("The grid was lowered to {FINEST_ASSEMBLY}, the finest for several parts.") });
         }
-        let mut spec: Scene3DSpec = serde_json::from_value(Value::Object(fields)).map_err(|e| refuse(e.to_string()))?;
+        let mut spec: Scene3DSpec = serde_json::from_value(Value::Object(fields)).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("unknown field `material`") || msg.contains("unknown field `root`") {
+                refuse("A shape inside \"root\" cannot have \"material\" or \"root\". Put \"material\" and \"root\" on each part directly inside top-level \"parts\": [{\"name\":...,\"material\":...,\"root\":{...}}, {\"name\":...,\"material\":...,\"root\":{...}}].".into())
+            } else {
+                refuse(msg)
+            }
+        })?;
         // The engine says which grid a thin plate needs, and a model only gets lost with it.
         let mut built = build_scene(&spec, true);
         while let Some(resolution) = built.as_ref().err().and_then(|e| finer(e)).filter(|r| *r > spec.resolution) {
@@ -171,6 +183,69 @@ impl Backpack for SolidPack {
     }
 }
 
+/// Extracts sibling part objects (`{name/material, root}`) that were accidentally pulled into a shape's `children`
+/// when a small model dropped a closing `]` before the next part in `"parts"`.
+fn pull_nested_parts(node: &mut Value, lifted: &mut Vec<Value>) {
+    match node {
+        Value::Array(items) => items.iter_mut().for_each(|n| pull_nested_parts(n, lifted)),
+        Value::Object(fields) => {
+            if let Some(Value::Array(kids)) = fields.get_mut("children") {
+                let mut keep = Vec::with_capacity(kids.len());
+                for mut k in std::mem::take(kids) {
+                    if k.get("root").is_some() && (k.get("material").is_some() || k.get("name").is_some()) {
+                        pull_nested_parts(&mut k, lifted);
+                        lifted.push(k);
+                    } else {
+                        pull_nested_parts(&mut k, lifted);
+                        keep.push(k);
+                    }
+                }
+                *kids = keep;
+            }
+            for (key, val) in fields.iter_mut() {
+                if key != "children" {
+                    pull_nested_parts(val, lifted);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pure geometric contact check for stacked or joined multi-part assemblies using CGRM-3D's exact `contacts` gaps.
+fn assembly_contact(_command: &Value, result: &Value, question: &str) -> Option<Doubt> {
+    if result["parts"].as_array().is_none_or(|p| p.len() < 2) {
+        return None;
+    }
+    let low = question.to_lowercase();
+    const FIT_CHECK: &[&str] = &["fit", "encaja", "cabe", "collid", "choca", "colision", "clearance", "holgura"];
+    if FIT_CHECK.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    const JOINED: &[&str] = &["on top", "resting on", "stacked", "mounted on", "welded on", "encima", "apilad", "sobre", "montad", "soldad"];
+    if !JOINED.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let contacts = result["contacts"].as_array()?;
+    if let Some(hit) = contacts.iter().find(|c| c["contact"] == "collision") {
+        let a = hit["parts"][0].as_str().unwrap_or("part 1");
+        let b = hit["parts"][1].as_str().unwrap_or("part 2");
+        let gap = hit["gap"]["value"].as_f64().unwrap_or(0.0);
+        return Some(Doubt {
+            key: "doubt_through",
+            text: format!("The parts '{a}' and '{b}' collide (overlap {gap:.2} mm). Every shape is centered at y = 0, so a base of height H1 at y = H1/2 spans [0, H1], and a part of height H2 resting on top of it has its center at y = H1 + H2/2."),
+        });
+    }
+    if !contacts.is_empty() && contacts.iter().all(|c| c["contact"] == "clearance" && c["gap"]["value"].as_f64().is_some_and(|g| g > 0.5)) {
+        let gap = contacts.iter().filter_map(|c| c["gap"]["value"].as_f64()).fold(f64::INFINITY, f64::min);
+        return Some(Doubt {
+            key: "doubt_gap",
+            text: format!("The parts do not touch: they are separated by a {gap:.2} mm gap. Every shape is centered at y = 0, so a base of height H1 at y = H1/2 spans [0, H1], and a part of height H2 resting on top of it has its center at y = H1 + H2/2."),
+        });
+    }
+    None
+}
+
 /// The grid that the engine asks for: "... Use resolution 92."
 fn finer(error: &str) -> Option<usize> {
     let (_, after) = error.split_once("Use resolution ")?;
@@ -201,9 +276,10 @@ fn doubt(command: &Value, question: &str) -> Option<Doubt> {
         let text = format!("The material {wrong} is not in the question, which says {}.", named.join(", "));
         return Some(Doubt { key: "doubt_material", text });
     }
-    // What an open box holds stops at its bottom, and so does a pocket.
+    // What an open box holds stops at its bottom, and so does a pocket — unless the question explicitly asks for a through-hole.
     const STOPS: &[&str] = &["open", "abierta", "abierto", "pocket", "cavity", "cavidad", "blind", "ciego", "deep", "hondo", "profundo", "profundidad", "depth", "fondo", "bottom", "cup", "taza", "vaso", "bowl", "cuenco"];
-    through.filter(|text| !(text.starts_with("A hole goes") && STOPS.iter().any(|w| word(w)))).map(|text| {
+    let explicit_through = low.contains("through") || low.contains("pasante") || low.contains("atraviesa");
+    through.filter(|text| !(text.starts_with("A hole goes") && !explicit_through && STOPS.iter().any(|w| word(w)))).map(|text| {
         // Coder 7B and Qwen3.5 4B moved the inside of a closed box by its wall, as if a piece started in its corner.
         if ["closed", "cerrada", "cerrado"].into_iter().any(word) {
             let text = "My question says closed, and the inside comes out on one side. Every box and cylinder is already centered in 0, so a closed piece takes its inside out with no translate: the same center, and two walls less in each size.".to_string();
@@ -452,6 +528,13 @@ fn known_as(material: &str) -> Option<&'static str> {
 
 /// Turns what models write into the engine's own form: a diameter, one child, or a move as an operation.
 fn long_form(node: &mut Value) {
+    if let Some(parts) = node.get_mut("parts").and_then(Value::as_array_mut) {
+        let mut lifted = Vec::new();
+        for part in parts.iter_mut() {
+            pull_nested_parts(part, &mut lifted);
+        }
+        parts.extend(lifted);
+    }
     match node {
         Value::Array(items) => items.iter_mut().for_each(long_form),
         Value::Object(fields) => {
@@ -712,6 +795,46 @@ mod tests {
         for wrong in [json!({"op": "solid"}), json!({"op": "solid", "root": {"op": "sphere", "width": 10}}), json!({"op": "solid", "root": {"op": "box", "size": [60, 0.01, 40]}})] {
             assert!(SolidPack.run(&wrong).unwrap_err().usage.is_some(), "{wrong}");
         }
+        let stray_mat = json!({
+            "op": "solid",
+            "parts": [{"name": "base", "material": "steel_304", "root": {"op": "box", "size": [60, 20, 40], "material": "aluminum_6061"}}]
+        });
+        let err = SolidPack.run(&stray_mat).unwrap_err();
+        assert!(err.error.contains("cannot have \"material\" or \"root\""), "{}", err.error);
+        assert!(err.usage.unwrap().contains("\"parts\""), "multi-part mistake should return a parts usage example");
+        // A sibling part pulled into `children` by a dropped `]` is cleanly hoisted back into `parts`.
+        let nested = json!({
+            "op": "solid",
+            "parts": [{
+                "name": "base",
+                "material": "steel_304",
+                "root": {
+                    "op": "subtract",
+                    "children": [
+                        {"op": "box", "size": [60, 20, 40]},
+                        {"op": "cylinder", "diameter": 10, "height": 30},
+                        {"name": "top", "material": "aluminum_6061", "root": {"op": "cylinder", "diameter": 20, "height": 20, "translate": [0, 20, 0]}}
+                    ]
+                }
+            }]
+        });
+        let built = SolidPack.run(&nested).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(built.result["parts"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn stacked_assembly_gap_and_collision_are_doubted() {
+        let q = "Build a steel base flange 20 mm thick and an aluminum cylinder resting on top of the flange. What is the total mass?";
+        let cmd = json!({"op": "solid", "parts": [{"name": "base", "material": "steel_304", "root": {"op": "box", "size": [200, 20, 100]}}, {"name": "cyl", "material": "aluminum_6061", "root": {"op": "cylinder", "diameter": 60, "height": 80}}]});
+        let parts = json!([{"name": "base"}, {"name": "cyl"}]);
+        let floating = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "clearance", "gap": {"value": 50.0, "unit": "mm"}}]});
+        let colliding = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "collision", "gap": {"value": -10.0, "unit": "mm"}}]});
+        let touching = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "touching", "gap": {"value": 0.0, "unit": "mm"}}]});
+        assert_eq!(assembly_contact(&cmd, &floating, q).map(|d| d.key), Some("doubt_gap"));
+        assert_eq!(assembly_contact(&cmd, &colliding, q).map(|d| d.key), Some("doubt_through"));
+        assert_eq!(assembly_contact(&cmd, &touching, q), None);
+        // Fit/clearance questions must not be doubted.
+        assert_eq!(assembly_contact(&cmd, &floating, "Does the cylinder fit on top with clearance?"), None);
     }
 
     #[test]

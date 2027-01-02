@@ -1121,6 +1121,25 @@ fn draw_curve(work: &Work, turn: &mut Turn, text: &str, round: usize, on_event: 
                 shape.code = law::renamed(&shape.code, name, &format!("({right})"));
             }
         }
+        // When the curve variable was also asserted as a point value (e.g. R = 6.37e6 m; v = sqrt(2*G*M/R); curve(v, R, ...)),
+        // expand the scalar step formula into the curve so `heights()` sweeps `shape.var` instead of a constant.
+        let step_defs: Vec<(String, String)> = steps
+            .iter()
+            .filter_map(|f| f.split_once('=').map(|(l, r)| (l.trim().to_string(), r.trim().to_string())))
+            .collect();
+        for _ in 0..step_defs.len() {
+            if law::names_in(&shape.code).iter().any(|n| n == &shape.var) {
+                break;
+            }
+            for (name, right) in &step_defs {
+                if law::names_in(&shape.code).iter().any(|n| n == name) && (law::names_in(right).iter().any(|n| n == &shape.var) || step_defs.iter().any(|(d, _)| law::names_in(right).iter().any(|n| n == d))) {
+                    if shape.code.trim() == name {
+                        shape.name = name.clone();
+                    }
+                    shape.code = law::renamed(&shape.code, name, &format!("({right})"));
+                }
+            }
+        }
         // The ends of the question are right, and a model forgets their unit.
         if let Some(e) = ends.as_ref().filter(|e| e.var.as_ref().is_none_or(|v| *v == shape.var)) {
             (shape.from, shape.to) = (e.from.clone(), e.to.clone());

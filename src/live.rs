@@ -116,17 +116,21 @@ fn real_model() {
     let cfg = EndpointConfig { base_url: get("CGRM_LIVE_URL", "http://127.0.0.1:8080/v1"), model: get("CGRM_LIVE_MODEL", "local"), ..Default::default() };
     let part: usize = get("CGRM_LIVE_PART", "0").parse().unwrap();
     let parts: usize = get("CGRM_LIVE_PARTS", "1").parse().unwrap();
-    let questions: Vec<Value> = serde_json::from_str(match get("CGRM_LIVE_SET", "").as_str() {
-        "unseen" => include_str!("../tests/unseen.json"),
-        "fresh" => include_str!("../tests/fresh.json"),
-        "fresh2" => include_str!("../tests/fresh2.json"),
-        "fresh3" => include_str!("../tests/fresh3.json"),
-        "fresh4" => include_str!("../tests/fresh4.json"),
-        "fresh5" => include_str!("../tests/fresh5.json"),
-        "fresh6" => include_str!("../tests/fresh6.json"),
-        "fresh7" => include_str!("../tests/fresh7.json"),
-        "fresh8" => include_str!("../tests/fresh8.json"),
-        _ => include_str!("../tests/live.json"),
+    let file_contents = std::env::var("CGRM_LIVE_FILE").ok().map(|p| std::fs::read_to_string(p).unwrap());
+    let questions: Vec<Value> = serde_json::from_str(match file_contents.as_deref() {
+        Some(raw) => raw,
+        None => match get("CGRM_LIVE_SET", "").as_str() {
+            "unseen" => include_str!("../tests/unseen.json"),
+            "fresh" => include_str!("../tests/fresh.json"),
+            "fresh2" => include_str!("../tests/fresh2.json"),
+            "fresh3" => include_str!("../tests/fresh3.json"),
+            "fresh4" => include_str!("../tests/fresh4.json"),
+            "fresh5" => include_str!("../tests/fresh5.json"),
+            "fresh6" => include_str!("../tests/fresh6.json"),
+            "fresh7" => include_str!("../tests/fresh7.json"),
+            "fresh8" => include_str!("../tests/fresh8.json"),
+            _ => include_str!("../tests/live.json"),
+        },
     })
     .unwrap();
     let registry = ModuleRegistry::default_scientific();

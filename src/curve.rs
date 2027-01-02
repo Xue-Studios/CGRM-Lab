@@ -65,10 +65,30 @@ fn words(text: &str) -> Vec<(usize, &str)> {
     text.split(cut).filter(|w| !w.is_empty()).map(|w| (w.as_ptr() as usize - text.as_ptr() as usize, w.trim_end_matches([',', '.']))).filter(|(_, w)| !w.is_empty()).collect()
 }
 
-/// A number with the unit that follows it: "4", "4 s" or "4s".
+/// A number with the unit that follows it: "4", "4 s", "4s" or "6.37e6 m".
 fn amount(words: &[(usize, &str)], at: usize) -> Option<(String, Option<String>, usize)> {
     let word = words.get(at)?.1.replace('−', "-");
-    let digits = word.len() - word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')).len();
+    let bytes = word.as_bytes();
+    let mut digits = 0;
+    if matches!(bytes.first(), Some(b'-' | b'+')) {
+        digits += 1;
+    }
+    while digits < bytes.len() && (bytes[digits].is_ascii_digit() || bytes[digits] == b'.') {
+        digits += 1;
+    }
+    // Scientific notation (e.g. 6.37e6, 1.5E-3), without swallowing units like "eV".
+    if digits > 0 && matches!(bytes.get(digits), Some(b'e' | b'E')) {
+        let mut exp = digits + 1;
+        if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+            exp += 1;
+        }
+        if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+            digits = exp;
+            while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+                digits += 1;
+            }
+        }
+    }
     let (number, stuck) = word.split_at(digits);
     let number = number.trim_start_matches('+').to_string();
     number.parse::<f64>().ok()?;
@@ -408,6 +428,9 @@ mod tests {
         assert_eq!(of("entre 2 y 8 cm"), some("", "2 cm", "8 cm"));
         assert_eq!(of("Un barco de 3 palos"), None);
         assert_eq!(of("Dibuja la tensión de un condensador de 3 uF y 9 V durante 20 ms."), some("", "0", "20 ms"));
+        assert_eq!(of("dibuja la velocidad de escape desde 6.37e6 m hasta 3.0e7 m."), some("", "6.37e6 m", "3.0e7 m"));
+        assert_eq!(of("for t from 1.5e-3 to 4.5e-3 s"), some("t", "1.5e-3 s", "4.5e-3 s"));
+        assert_eq!(of("from 2.0eV to 5.0eV"), some("", "2.0 eV", "5.0 eV"));
     }
 
     #[test]

@@ -335,6 +335,7 @@ const WORDS = {
   doubt_far_density: ["No material is so dense, so the law of the model may be wrong.", "Ningún material es tan denso, así que la ley del modelo puede estar mal."],
   doubt_walls: ["The walls of the box don't measure what the question says.", "Las paredes de la caja no miden lo que dice la pregunta."],
   doubt_through: ["Two parts of the piece go through each other, or one sticks out.", "Dos partes de la pieza se atraviesan, o una sobresale."],
+  doubt_gap: ["Two parts of the assembly do not touch and float apart.", "Dos partes del ensamblaje no se tocan y quedan separadas."],
   doubt_tones: ["A frequency of the question isn't in the sound.", "Una frecuencia de la pregunta no está en el sonido."],
   doubt_gravity: ["What the model calls g doesn't have the unit of an acceleration, so its formula is wrong.", "Lo que el modelo llama g no tiene unidad de aceleración, así que su fórmula está mal."],
   doubt_pendulum: ["With the slope of your line, the law of a pendulum, T = 2π√(L/g), gives another value. The model's formula may lack a constant.", "Con la pendiente de tu recta, la ley del péndulo, T = 2π√(L/g), da otro valor. A la fórmula del modelo puede faltarle una constante."],
