@@ -49,10 +49,14 @@
         <p class="note" data-t="modelHelp"></p>
         <div id="servers"></div>
         <label class="field"><span data-t="address"></span><input id="address" spellcheck="false" autocomplete="off" /></label>
-        <label class="field"><span data-t="modelName"></span><input id="modelName" list="models" spellcheck="false" autocomplete="off" /></label>
-        <datalist id="models"></datalist>
+        <p id="cloudNote" class="note" hidden></p>
         <label class="field"><span data-t="apiKey"></span><input id="key" type="password" autocomplete="off" /></label>
-        <label class="option"><input id="remember" type="checkbox" /><span data-t="rememberKey"></span></label>
+        <label class="option"><input id="remember" type="checkbox" /><span><span data-t="rememberKey"></span><small data-t="keyNote"></small></span></label>
+        <div class="field" id="modelPicker">
+          <label for="modelName" data-t="modelName"></label>
+          <div class="pick"><input id="modelName" spellcheck="false" autocomplete="off" /><button id="showModels" type="button" aria-expanded="false" aria-controls="modelList"></button></div>
+          <div id="modelList" hidden></div>
+        </div>
         <label class="field range"><span><span data-t="temperature"></span> <output id="temperatureText"></output></span><input id="temperature" type="range" min="0" max="1" step="0.05" /></label>
         <div class="buttons"><button id="saveModel" type="button" class="main" data-t="save"></button><button id="test" type="button" class="link" data-t="test"></button></div>
         <p id="testResult" class="note" role="status"></p>
@@ -82,6 +86,7 @@
         <h2 data-t="limits"></h2>
         <p class="note" data-t="limitsText"></p>
         <p id="version" class="note"></p>
+        <details id="licenses"><summary data-t="licenses"></summary><pre id="licensesText"></pre></details>
       </section>
     </div>
   </dialog>

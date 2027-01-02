@@ -165,6 +165,15 @@ fn asked(prompt: &str) -> Vec<&'static Form> {
 
 pub struct LogicPack;
 
+/// How a small model can tell a "some", which has no sign of its own. Without this, one wrote `some_glims -> green`.
+const ONE_OF_THEM: &str = r#"For one "some", take one of those things and write what is true of it. Some cats are black and every cat purrs: premises ["cat","black","cat -> purrs"], conclusion "purrs && black". With two different "some" it can't be told this way."#;
+
+/// How many times a question says "some".
+fn somes(question: &str) -> usize {
+    let low = question.to_lowercase();
+    low.split(|c: char| !c.is_alphanumeric()).filter(|w| matches!(*w, "some" | "algún" | "algun" | "alguno" | "alguna" | "algunos" | "algunas")).count()
+}
+
 impl Backpack for LogicPack {
     fn id(&self) -> &'static str {
         "logic"
@@ -195,7 +204,8 @@ impl Backpack for LogicPack {
                 false => format!("- {}: {}", f.when, f.usage),
             })
             .collect();
-        format!("{RULES}\n{}", lines.join("\n"))
+        let one = if somes(prompt) > 0 { format!("\n- {ONE_OF_THEM}") } else { String::new() };
+        format!("{RULES}\n{}{one}", lines.join("\n"))
     }
 
     fn examples(&self, prompt: &str) -> Vec<(&'static str, &'static str)> {
@@ -204,7 +214,15 @@ impl Backpack for LogicPack {
         forms.iter().take(EXAMPLES).map(|f| (f.question, f.usage)).collect()
     }
 
-    fn doubt(&self, _: &Value, result: &Value, _: &str) -> Option<Doubt> {
+    fn doubt(&self, command: &Value, result: &Value, question: &str) -> Option<Doubt> {
+        if command["op"] == "entails" {
+            let text = json!([command["premises"], command["conclusion"]]).to_string().to_lowercase();
+            let named = ["some_", "all_", "algun_", "alguno_", "algunos_", "algunas_", "todos_", "todas_"].iter().any(|w| text.contains(w));
+            // Two "some" can be two different things, and here both would be the same one.
+            if named || (somes(question) > 2 && result["verdict"] == "follows") {
+                return Some(Doubt { key: "doubt_some", text: format!("A statement here is true or false of one thing, and has no \"some\" or \"all\" in its name. {ONE_OF_THEM}") });
+            }
+        }
         let names = result["check_the_names"].as_str()?;
         let text = format!("A rule or the query uses something that no fact or rule gives, so nothing can follow from it: {names} Add the rule that is missing.");
         Some(Doubt { key: "doubt_names", text })
@@ -548,7 +566,7 @@ fn read(op: &str, command: &Value, report: LogicReport) -> Result<Answer, String
         let line = |s: &Step| if s.from.is_empty() { s.text.clone() } else { format!("{}, from {}", s.text, s.from.join(" and ")) };
         result["steps"] = steps.iter().take(12).map(line).collect();
     }
-    let view = View { pack: "logic", verdict, says, detail, tone, main: None, fields, values, steps, table, warnings: Vec::new(), media: Vec::new(), sha256: report.proof_sha256 };
+    let view = View { pack: "logic", verdict, says, detail, tone, fields, values, steps, table, warnings: Vec::new(), media: Vec::new(), sha256: report.proof_sha256 };
     Ok(Answer { result, view })
 }
 
@@ -601,6 +619,19 @@ mod tests {
             assert_eq!(answer.view.verdict, expected, "{}", form.op);
             assert!(answer.result.to_string().len() < 900, "{}", answer.result);
         }
+    }
+
+    #[test]
+    fn a_some_is_told_of_one_thing() {
+        let asked = "Some cats are black. Every cat purrs. Does it follow that some black things purr?";
+        assert!(LogicPack.guide(asked).contains(ONE_OF_THEM) && !LogicPack.guide("Does it follow that it rained?").contains(ONE_OF_THEM));
+        let doubt = |command: Value, question: &str| LogicPack.doubt(&command, &run(command.clone()).result, question).map(|d| d.key);
+        let right = json!({"op":"entails","premises":["cat","black","cat -> purrs"],"conclusion":"purrs && black"});
+        assert_eq!(verdict(right.clone()).0, "follows");
+        assert_eq!(doubt(right, asked), None);
+        assert_eq!(doubt(json!({"op":"entails","premises":["all_cats -> purr","some_cats -> black"],"conclusion":"some_black -> purr"}), asked), Some("doubt_some"));
+        let two = json!({"op":"entails","premises":["cat","black","black","coal"],"conclusion":"cat && coal"});
+        assert_eq!(doubt(two, "Some cats are black. Some black things are coal. Does it follow that some cats are coal?"), Some("doubt_some"));
     }
 
     #[test]

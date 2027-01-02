@@ -83,8 +83,6 @@ pub struct View {
     /// Another key, and what it holds: `broken`, `clash`...
     pub detail: Option<(&'static str, String)>,
     pub tone: Tone,
-    /// The number that the person will look for first: what it is, its value and its unit.
-    pub main: Option<(&'static str, String, &'static str)>,
     pub fields: Vec<Field>,
     pub values: Vec<Values>,
     pub steps: Vec<Step>,
@@ -224,8 +222,8 @@ impl Coprocessor for PackModule {
         self.0.examples(prompt)
     }
 
-    fn doubt(&self, command: &Value, result: &Value, question: &str) -> Option<Doubt> {
-        self.0.doubt(command, result, question)
+    fn doubt(&self, command: &Value, results: &[Value], question: &str) -> Option<Doubt> {
+        self.0.doubt(command, results.last()?, question)
     }
 
     fn execute_cmd(&self, ctx: &mut TurnContext, cmd: &Value) -> Option<Value> {

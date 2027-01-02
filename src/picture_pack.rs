@@ -129,7 +129,6 @@ impl Backpack for PicturePack {
             says,
             detail: None,
             tone: if clear { Tone::Holds } else { Tone::Unknown },
-            main: None,
             fields: Vec::new(),
             values: vec![Values {
                 label: "measured",

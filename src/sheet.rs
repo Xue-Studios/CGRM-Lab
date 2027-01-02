@@ -8,11 +8,12 @@ use serde_json::{json, Value};
 
 use crate::backpack::View;
 use crate::canvas_dsl::CanvasLabel;
-use crate::check::check_reply;
+use crate::check::{agree, check_reply, claims_cgrm, Agreed};
 use crate::coprocessor::{ModuleRegistry, TurnContext};
 use crate::llm_client::ChatMsg;
 use crate::numbers::NumberCheck;
-use crate::orchestrator::TraceStep;
+use crate::orchestrator::{TraceStep, TurnStatus};
+use crate::solid_pack::supposed;
 use crate::storage::{ChatSession, StoredTurn};
 
 #[derive(Debug, Serialize)]
@@ -35,9 +36,17 @@ pub struct Sheet {
     pub drawing: Option<Drawing>,
     /// The numbers of the explanation against the results as they are now.
     pub check: Option<NumberCheck>,
-    /// Why some command may not be what the question asks for, as keys that the window translates.
-    pub doubts: Vec<&'static str>,
+    /// What CGRM says of the answer that the model gave before it ran. Nothing in a sheet where it ran first.
+    pub agreement: Option<Agreed>,
+    /// Why some command may not be what the question asks for: its place, and a key that the window translates.
+    pub doubts: Vec<(usize, &'static str)>,
     pub edited: bool,
+    /// The model answered alone, and the person can have CGRM check it.
+    pub can_check: bool,
+    /// The text tells results of CGRM, and there is no command behind it.
+    pub invented: bool,
+    /// What the model chose in a solid and the question doesn't say: the place of the command, and the path in it.
+    pub supposed: Vec<(usize, String)>,
 }
 
 /// Runs the commands in a new engine and compares `reply` with what comes out.
@@ -46,19 +55,27 @@ pub fn run(registry: &ModuleRegistry, commands: &[Value], reply: &str, question:
     let mut ctx = TurnContext::new();
     let mut results = Vec::with_capacity(commands.len());
     let mut views = Vec::with_capacity(commands.len());
-    let mut doubts = Vec::new();
-    for command in commands {
-        let result = registry.dispatch_command(&mut ctx, &ids, command);
-        if let Some(doubt) = registry.doubt(command, &result, question).filter(|d| !doubts.contains(&d.key)) {
-            doubts.push(doubt.key);
+    let mut commands = commands.to_vec();
+    for command in &mut commands {
+        let mut result = registry.dispatch_command(&mut ctx, &ids, command);
+        // A sheet of before can have a name that Lab now writes in another way.
+        if let Some(code) = result.as_object_mut().and_then(|r| r.remove("written")) {
+            command["code"] = code;
         }
         results.push(result);
         views.push(ctx.view.take());
     }
+    let mut doubts: Vec<(usize, &'static str)> = Vec::new();
+    for (i, doubt) in registry.doubts(&commands, &results, question) {
+        doubts.retain(|(_, key)| *key != doubt.key);
+        doubts.push((i, doubt.key));
+    }
     let calculated = commands.iter().any(|c| c["op"].as_str().and_then(|op| registry.owner(op)).is_some_and(|id| id != "canvas"));
-    let step = TraceStep { round: 1, raw_block: String::new(), commands: commands.to_vec(), results, kernel_ms: 0.0 };
+    let step = TraceStep { round: 1, raw_block: String::new(), commands, results, kernel_ms: 0.0 };
     let steps = [step];
-    let check = calculated.then(|| check_reply(reply, &steps, question));
+    // An answer with no command behind it has numbers that nobody checked, and the sheet says so too.
+    let alone = steps[0].commands.is_empty() && !reply.trim().is_empty();
+    let check = (calculated || alone).then(|| check_reply(reply, &steps, question));
     let [step] = steps;
     Sheet {
         commands: step.commands,
@@ -67,8 +84,12 @@ pub fn run(registry: &ModuleRegistry, commands: &[Value], reply: &str, question:
         figure: ctx.latest_figure.map(|(payload, _)| payload),
         drawing: ctx.latest_canvas.map(|(code, labels, render)| Drawing { code, labels, scalars: ctx.scalars, warnings: render.warnings }),
         check,
+        agreement: None,
         doubts,
         edited: false,
+        can_check: false,
+        invented: alone && claims_cgrm(reply),
+        supposed: Vec::new(),
     }
 }
 
@@ -109,6 +130,18 @@ pub fn open(registry: &ModuleRegistry, session: &ChatSession, turn: usize) -> Re
     let t = session.turns.get(turn).ok_or("This question is no longer in the sheet.")?;
     let mut sheet = run(registry, &commands_of(t), &t.assistant_reply, &question_of(session, turn));
     sheet.edited = t.edited.is_some();
+    // An explanation written again speaks of the results, so it can't be checked against them.
+    let first = t.answered.as_ref().filter(|_| t.first_reply.is_none());
+    sheet.agreement = first.map(|a| agree(&a.first, &sheet.commands, &sheet.results, &question_of(session, turn), !sheet.doubts.is_empty()));
+    let solids = |t: &StoredTurn| commands_of(t).into_iter().filter(|c| c["op"] == "solid").collect::<Vec<_>>();
+    let before: Vec<Value> = session.turns[..turn].iter().flat_map(solids).collect();
+    let earlier = session.turns[..turn].iter().map(|t| t.user_prompt.as_str()).collect::<Vec<_>>().join("\n");
+    // A measure that the person changed is theirs.
+    let written: Vec<&Value> = t.trace.iter().flat_map(|s| &s.commands).filter(|c| c["op"] == "solid").collect();
+    for (i, command) in sheet.commands.iter().enumerate().filter(|(_, c)| c["op"] == "solid") {
+        let mine = |path: &String| !sheet.edited || written.iter().any(|w| w.pointer(path) == command.pointer(path));
+        sheet.supposed.extend(supposed(command, &t.user_prompt, &earlier, &before).into_iter().filter(mine).map(|path| (i, path)));
+    }
     Ok(sheet)
 }
 
@@ -116,17 +149,72 @@ pub fn open(registry: &ModuleRegistry, session: &ChatSession, turn: usize) -> Re
 pub fn history(registry: &ModuleRegistry, turns: &[StoredTurn]) -> Vec<ChatMsg> {
     let mut out = Vec::new();
     for t in turns {
+        // A question with no answer teaches nothing, and some servers refuse an empty message.
+        let silent = t.assistant_reply.trim().is_empty() && t.compare_off_reply.is_none();
+        if silent && !matches!(t.status, TurnStatus::CgrmUsed(_)) {
+            continue;
+        }
         out.push(ChatMsg { role: "user".into(), content: t.user_prompt.clone() });
         let off = t.compare_off_reply.as_ref().filter(|_| t.compare_use_off_in_context);
         let mut content = off.unwrap_or(&t.assistant_reply).clone();
+        if content.trim().is_empty() {
+            content = format!("(CGRM gave the answer: {}.)", in_words(&run(registry, &commands_of(t), "", "")));
+        }
+        if commands_of(t).is_empty() && claims_cgrm(&content) {
+            content = "(I answered this alone, and CGRM made nothing for it.)".into();
+        }
         if let Some(edited) = &t.edited {
-            let now = run(registry, edited, "", "");
-            let results: Vec<&Value> = now.results.iter().filter(|r| r["ok"] == true).collect();
-            content.push_str(&format!("\n\n[The user changed the data afterwards. The results are now: {}]", json!(results)));
+            content.push_str(&format!("\n\n[The user changed the data afterwards, and now it gives: {}.]", in_words(&run(registry, edited, "", ""))));
         }
         out.push(ChatMsg { role: "assistant".into(), content });
     }
     out
+}
+
+/// The results of a turn in words, for whoever has no sheet to see them in.
+pub fn told(registry: &ModuleRegistry, trace: &[TraceStep]) -> String {
+    let commands: Vec<Value> = trace.iter().flat_map(|s| s.commands.iter().zip(&s.results)).filter(|(_, r)| r["ok"] == true).map(|(c, _)| c.clone()).collect();
+    in_words(&run(registry, &commands, "", ""))
+}
+
+/// A value with the digits that its margin leaves, or with six.
+fn tidy(v: f64, err: f64) -> String {
+    let size = if err > 0.0 { err } else { v.abs() * 1e-4 };
+    let places = if size > 0.0 { 1 - size.log10().floor() as i32 } else { 0 };
+    if !(-4..=12).contains(&places) {
+        return format!("{v:.4e}");
+    }
+    let text = format!("{v:.*}", places.max(0) as usize);
+    if err > 0.0 || !text.contains('.') { text } else { text.trim_end_matches('0').trim_end_matches('.').to_string() }
+}
+
+/// The results of a sheet as a person would say them. A model that got the JSON of a sound wrote the JSON of a symphony
+/// that nobody had made.
+fn in_words(sheet: &Sheet) -> String {
+    let number = |q: &Value| {
+        // A number with no unit and no margin comes bare.
+        if let Some(v) = q.as_f64() {
+            return Some(tidy(v, 0.0));
+        }
+        let margin = q["err_rss"].as_f64().filter(|e| *e > 0.0).unwrap_or(0.0);
+        let err = if margin > 0.0 { format!(" ± {}", tidy(margin, margin)) } else { String::new() };
+        q["value"].as_f64().map(|v| format!("{}{err}{}", tidy(v, margin), q["unit"].as_str().map_or(String::new(), |u| format!(" {u}"))))
+    };
+    let mut out = Vec::new();
+    // A fit has a dozen numbers, and what the person asked for comes after it.
+    let more = sheet.commands.iter().zip(&sheet.results).any(|(c, r)| c["op"] == "eval" && r["ok"] == true && r["kind"] != "fit");
+    for ((command, result), view) in sheet.commands.iter().zip(&sheet.results).zip(&sheet.views) {
+        if let Some(view) = view {
+            out.push(view.says.trim_end_matches('.').to_string());
+            out.extend(view.values.iter().flat_map(|v| &v.items).map(|(name, text)| format!("{} {text}", name.replace('_', " ")).trim().to_string()));
+        } else if command["op"] == "eval" && result["ok"] == true && !(more && result["kind"] == "fit") {
+            match result["bound_vars"].as_object() {
+                Some(named) => out.extend(named.iter().filter_map(|(name, q)| Some(format!("{name} = {}", number(q)?)))),
+                None => out.extend(number(result)),
+            }
+        }
+    }
+    out.join("; ")
 }
 
 /// A calculation typed by the person, with the names that the sheet and the earlier ones defined.
@@ -194,7 +282,22 @@ mod tests {
         assert_eq!(sheet.results[2]["bound_vars"]["d"]["value"], 60.0);
         assert_eq!(sheet.check.unwrap().marks[0].1, Source::Model);
         let told = history(&registry, &s.turns);
-        assert!(told[1].content.contains("changed the data") && told[1].content.contains("60"));
+        assert!(told[1].content.contains("changed the data") && told[1].content.contains("d = 60 m"), "{}", told[1].content);
+    }
+
+    #[test]
+    fn the_next_question_gets_no_json_and_no_made_up_result() {
+        let registry = ModuleRegistry::default_scientific();
+        let tone = json!([{"op": "audio", "duration_s": 1, "math_code": "s = 0.5*sin(tau*440*t); l = s; r = s"}]);
+        let mut sound = turn(tone.clone(), "You hear an A.");
+        sound.edited = Some(tone.as_array().unwrap().clone());
+        let made_up = turn(json!([]), "The symphony was processed as a sound (verdict). {\"ok\": true, \"verdict\": \"symphony\"}");
+        let s = session(vec![sound, made_up]);
+        let told = history(&registry, &s.turns);
+        assert!(told[1].content.contains("strongest frequency 440") && told.iter().all(|m| !m.content.contains(['{', '"']) && !m.content.contains("verdict")), "{told:?}");
+        let sheet = open(&registry, &s, 1).unwrap();
+        assert!(sheet.invented && sheet.check.is_some());
+        assert!(!open(&registry, &s, 0).unwrap().invented);
     }
 
     #[test]

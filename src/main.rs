@@ -8,11 +8,15 @@ mod canvas_dsl;
 mod check;
 mod commands;
 mod coprocessor;
+mod curve;
 mod figure;
+mod formulas;
+mod law;
 mod format;
 #[cfg(test)]
 mod live;
 mod llm_client;
+mod local_models;
 mod logic_pack;
 mod media;
 mod numbers;
@@ -23,6 +27,7 @@ mod sci_module;
 mod sheet;
 mod solid_pack;
 mod storage;
+mod table;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,13 +41,13 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::canvas_dsl::{encode_png_rgba, render_canvas_with_labels, CanvasLabel};
-use crate::coprocessor::ModuleRegistry;
-use crate::llm_client::{probe_endpoint, EndpointConfig};
-use crate::orchestrator::{explain_again, run_compare, run_turn_with, ProgressEvent};
+use crate::coprocessor::{ModuleRegistry, RoutingMode};
+use crate::llm_client::EndpointConfig;
+use crate::orchestrator::{check_answer, explain_again, run_compare, run_turn_with, ProgressEvent, TurnStatus};
 use crate::proxy_bridge::{ProxyHandle, ProxyTelemetryEvent, SharedProxyState};
 use crate::sheet::Sheet;
 use crate::storage::{
-    delete_session, load_config, load_sessions, save_config, save_session, AppConfig, ChatSession,
+    delete_session, is_temporary, load_config, load_sessions, save_config, save_session, AppConfig, ChatSession,
     StoredTurn,
 };
 
@@ -128,6 +133,8 @@ struct AppState {
     cancel_flag: Mutex<Arc<AtomicBool>>,
     proxy_state: Arc<RwLock<SharedProxyState>>,
     proxy_handle: Mutex<Option<ProxyHandle>>,
+    /// Stops the download of a model, while there is one.
+    download: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 fn new_session() -> ChatSession {
@@ -166,25 +173,104 @@ fn get_bootstrap(state: State<'_, AppState>) -> Value {
         "examples": EXAMPLES,
         "backpacks": backpacks,
         "proxy_running": proxy_running,
+        "temporary": std::env::current_exe().is_ok_and(|p| is_temporary(&p)),
     })
+}
+
+/// The programs on this computer that can answer, with their models.
+#[tauri::command]
+async fn find_servers_cmd() -> Vec<local_models::Found> {
+    tauri::async_runtime::spawn_blocking(local_models::find).await.unwrap_or_default()
+}
+
+/// Whether this model really answers.
+#[tauri::command]
+async fn try_model_cmd(endpoint: EndpointConfig) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || local_models::try_model(&endpoint)).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads the model that Lab offers. Only a button of the person does it.
+#[tauri::command]
+fn download_model_cmd(app: AppHandle, state: State<'_, AppState>) {
+    let mut download = state.download.lock().unwrap();
+    if download.is_some() {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    *download = Some(Arc::clone(&cancel));
+    thread::spawn(move || {
+        let mut told = SystemTime::UNIX_EPOCH;
+        let result = local_models::pull(local_models::OLLAMA, local_models::MODEL, &cancel, |done, all| {
+            if done == all || told.elapsed().is_ok_and(|t| t.as_millis() > 250) {
+                told = SystemTime::now();
+                let _ = app.emit("model:progress", json!({"done": done, "all": all}));
+            }
+        });
+        *app.state::<AppState>().download.lock().unwrap() = None;
+        let endpoint = json!({"base_url": format!("{}/v1", local_models::OLLAMA), "model": local_models::MODEL});
+        let _ = app.emit("model:done", json!({"error": result.err(), "endpoint": endpoint}));
+    });
+}
+
+#[tauri::command]
+fn stop_download_cmd(state: State<'_, AppState>) {
+    if let Some(cancel) = &*state.download.lock().unwrap() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Opens the page of Ollama in the browser. The address is fixed: nothing can ask for another one.
+#[tauri::command]
+fn open_ollama_page_cmd() -> Result<(), String> {
+    let (program, first) = if cfg!(windows) {
+        ("rundll32", Some("url.dll,FileProtocolHandler"))
+    } else if cfg!(target_os = "macos") {
+        ("open", None)
+    } else {
+        ("xdg-open", None)
+    };
+    let page = local_models::OLLAMA_PAGE;
+    std::process::Command::new(program).args(first).arg(page).spawn().map(drop).map_err(|e| format!("The browser didn't open. The address is {page}: {e}"))
+}
+
+/// The program is one file, so its licenses go inside.
+#[tauri::command]
+fn licenses_cmd() -> String {
+    [
+        include_str!("../NOTICE"),
+        include_str!("../LICENSE"),
+        include_str!("../licenses/MIT-KaTeX.txt"),
+        include_str!("../licenses/OFL-HostGrotesk.txt"),
+        include_str!("../licenses/OFL-GFSNeohellenic.txt"),
+    ]
+    .join("\n\n----------------------------------------\n\n")
+}
+
+/// Saves this program where the person says, for when it was opened from inside a ZIP.
+#[tauri::command]
+async fn save_program_cmd() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        let name = program.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() else {
+            return Ok(json!({"cancelled": true}));
+        };
+        std::fs::copy(&program, &path).map_err(|e| format!("Write error: {e}"))?;
+        Ok(json!({"cancelled": false, "path": path.display().to_string()}))
+    })
+    .await
+    .map_err(|e| format!("The program could not be saved: {e}"))?
 }
 
 #[tauri::command]
 async fn probe_llm(endpoint: EndpointConfig) -> Value {
-    let res = tauri::async_runtime::spawn_blocking(move || probe_endpoint(&endpoint))
-        .await
-        .map_err(|e| format!("Join error: {e}"))
-        .and_then(|r| r);
-    match res {
-        Ok((models, latency_ms)) => json!({
-            "ok": true,
-            "models": models,
-            "latency_ms": (latency_ms * 10.0).round() / 10.0,
-        }),
-        Err(err) => json!({
-            "ok": false,
-            "error": err,
-        }),
+    match tauri::async_runtime::spawn_blocking(move || local_models::models_of(&endpoint)).await.map_err(|e| e.to_string()).and_then(|r| r) {
+        Ok(found) => {
+            let mut told = json!(found);
+            told["ok"] = json!(true);
+            told
+        }
+        Err(error) => json!({"ok": false, "error": error}),
     }
 }
 
@@ -267,7 +353,13 @@ fn toggle_compare_context_cmd(
 async fn open_turn_cmd(state: State<'_, AppState>, session_id: String, turn_index: usize) -> Result<Sheet, String> {
     let session = session_copy(&state, &session_id)?;
     let registry = Arc::clone(&state.registry);
-    tauri::async_runtime::spawn_blocking(move || sheet::open(&registry, &session, turn_index))
+    let toggles = state.config.lock().unwrap().toggles.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut sheet = sheet::open(&registry, &session, turn_index)?;
+        let turn = &session.turns[turn_index];
+        sheet.can_check = turn.status == TurnStatus::PassiveBypassed && toggles.mode != RoutingMode::Off && !turn.assistant_reply.trim().is_empty() && turn.compare_off_reply.is_none();
+        Ok(sheet)
+    })
         .await
         .map_err(|e| format!("The sheet could not be calculated: {e}"))?
 }
@@ -541,6 +633,9 @@ fn send_turn_cmd(
     }
     let session = session_copy(&state, &session_id)?;
     let cfg = state.config.lock().unwrap().clone();
+    if cfg.endpoint.model.trim().is_empty() {
+        return Err(local_models::NO_MODEL.into());
+    }
     let cancel = next_cancel_flag(&state);
     let registry = Arc::clone(&state.registry);
     let given: Vec<Value> = picture.into_iter().collect();
@@ -595,6 +690,9 @@ fn send_turn_cmd(
 fn rewrite_turn_cmd(app: AppHandle, state: State<'_, AppState>, session_id: String, turn_index: usize) -> Result<(), String> {
     let session = session_copy(&state, &session_id)?;
     let cfg = state.config.lock().unwrap().clone();
+    if cfg.endpoint.model.trim().is_empty() {
+        return Err(local_models::NO_MODEL.into());
+    }
     let cancel = next_cancel_flag(&state);
     let registry = Arc::clone(&state.registry);
 
@@ -602,7 +700,8 @@ fn rewrite_turn_cmd(app: AppHandle, state: State<'_, AppState>, session_id: Stri
         let rewritten = sheet::open(&registry, &session, turn_index).and_then(|now| {
             let history = sheet::history(&registry, &session.turns[..turn_index]);
             let prompt = &session.turns[turn_index].user_prompt;
-            explain_again(&cfg.endpoint, &history, prompt, &now.commands, &now.results, &cancel, |ev| emit_progress(&app, ev))
+            let changed = now.edited || !session.turns[turn_index].assistant_reply.trim().is_empty();
+            explain_again(&cfg.endpoint, &history, prompt, &now.commands, &now.results, changed, &cancel, |ev| emit_progress(&app, ev))
         });
         let state = app.state::<AppState>();
         let saved = rewritten.and_then(|done| {
@@ -612,10 +711,47 @@ fn rewrite_turn_cmd(app: AppHandle, state: State<'_, AppState>, session_id: Stri
             with_session(&state, &session_id, |sess| {
                 let turn = sess.turns.get_mut(turn_index).ok_or("This question is no longer in the sheet.")?;
                 let old = (std::mem::replace(&mut turn.assistant_reply, done.content), std::mem::replace(&mut turn.number_check, check));
-                turn.first_reply.get_or_insert(old);
+                // The first explanation takes the place of none.
+                if !old.0.trim().is_empty() {
+                    turn.first_reply.get_or_insert(old);
+                }
                 turn.usage.add(&done.usage);
                 turn.llm_ms += done.latency_ms;
                 turn.rounds += 1;
+                let _ = save_session(sess);
+                Ok(sess.clone())
+            })
+        });
+        emit_done(&app, saved);
+    });
+    Ok(())
+}
+
+/// Checks with CGRM an answer that the model gave alone. Only a button of the person does it.
+#[tauri::command]
+fn check_turn_cmd(app: AppHandle, state: State<'_, AppState>, session_id: String, turn_index: usize) -> Result<(), String> {
+    let session = session_copy(&state, &session_id)?;
+    let cfg = state.config.lock().unwrap().clone();
+    if cfg.endpoint.model.trim().is_empty() {
+        return Err(local_models::NO_MODEL.into());
+    }
+    let old = session.turns.get(turn_index).cloned().ok_or("This question is no longer in the sheet.")?;
+    let cancel = next_cancel_flag(&state);
+    let registry = Arc::clone(&state.registry);
+
+    thread::spawn(move || {
+        let history = sheet::history(&registry, &session.turns[..turn_index]);
+        let checked = check_answer(&cfg.endpoint, &history, &old.user_prompt, &old.assistant_reply, &cfg.toggles, &registry, &cancel, |ev| emit_progress(&app, ev));
+        let state = app.state::<AppState>();
+        let saved = checked.and_then(|out| {
+            let mut turn = StoredTurn::new(old.user_prompt.clone(), out);
+            turn.usage.add(&old.usage);
+            turn.llm_ms += old.llm_ms;
+            turn.rounds += old.rounds;
+            turn.process_log.splice(0..0, old.process_log);
+            turn.thinking = [old.thinking, turn.thinking].iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            with_session(&state, &session_id, |sess| {
+                *sess.turns.get_mut(turn_index).ok_or("This question is no longer in the sheet.")? = turn;
                 let _ = save_session(sess);
                 Ok(sess.clone())
             })
@@ -642,6 +778,7 @@ fn main() {
         cancel_flag: Mutex::new(Arc::new(AtomicBool::new(false))),
         proxy_state,
         proxy_handle: Mutex::new(None),
+        download: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -649,6 +786,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             probe_llm,
+            find_servers_cmd,
+            try_model_cmd,
+            download_model_cmd,
+            stop_download_cmd,
+            open_ollama_page_cmd,
+            save_program_cmd,
+            licenses_cmd,
             save_app_config,
             create_session_cmd,
             delete_session_cmd,
@@ -658,6 +802,7 @@ fn main() {
             edit_turn_cmd,
             calculate_cmd,
             rewrite_turn_cmd,
+            check_turn_cmd,
             render_canvas_preview,
             export_canvas_png_cmd,
             render_figure_cmd,

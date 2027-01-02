@@ -35,6 +35,9 @@ jobs:
   windows:
     name: Windows app
     runs-on: windows-latest
+    env:
+      # Without this the program needs the Visual C++ runtime, which not every PC has.
+      STATIC_VCRUNTIME: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,7 +48,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-${{ hashFiles('Cargo.lock') }}
+          key: windows-static-${{ hashFiles('Cargo.lock') }}
       - run: cargo build --release --locked
       - uses: actions/cache/save@v4
         if: steps.cache.outputs.cache-hit != 'true'
@@ -54,21 +57,27 @@ jobs:
         with:
           node-version: "22"
       - name: Let the test connect to the window
+        # The names of these values make no difference between capitals and small letters.
         run: reg add HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments /v cgrm-lab.exe /d "--remote-debugging-port=9333" /f
+      - name: Name it as people download it
+        shell: bash
+        run: |
+          mkdir app && cp target/release/cgrm-lab.exe app/CGRM-Lab.exe
+          if grep -qai 'vcruntime140' app/CGRM-Lab.exe; then echo 'It needs the Visual C++ runtime.'; exit 1; fi
+          sha256sum app/CGRM-Lab.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Open it as somebody new, from inside a ZIP and with no model
+        run: node tests/first.mjs app/CGRM-Lab.exe screenshots
       - name: Open the app and work with it
-        run: node tests/window.mjs target/release/cgrm-lab.exe screenshots
-      - uses: actions/upload-artifact@v4
+        run: node tests/window.mjs app/CGRM-Lab.exe screenshots
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshots
           path: screenshots
-      - name: Put the app with its licenses
-        if: always()
-        shell: bash
-        run: mkdir app && cp -r target/release/cgrm-lab.exe LICENSE NOTICE licenses app/
-      - uses: actions/upload-artifact@v4
+      # One file and no ZIP: it downloads as CGRM-Lab.exe. Its licenses are in Settings.
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: CGRM-Lab-windows
-          path: app
+          path: app/CGRM-Lab.exe
+          archive: false
           if-no-files-found: error

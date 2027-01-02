@@ -12,12 +12,18 @@ use crate::canvas_dsl::{encode_png_rgba, CanvasLabel};
 use crate::coprocessor::ModuleToggles;
 use crate::llm_client::{EndpointConfig, TokenUsage};
 use crate::numbers::NumberCheck;
-use crate::orchestrator::{TraceStep, TurnOutcome, TurnStatus};
+use crate::orchestrator::{Answered, TraceStep, TurnOutcome, TurnStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub endpoint: EndpointConfig,
     pub remember_api_key: bool,
+    /// The key of each server, by its address, so that no server gets the key of another one.
+    #[serde(default)]
+    pub keys: HashMap<String, String>,
+    /// The models that the person took off the list of each server. They are still in that server.
+    #[serde(default)]
+    pub hidden: HashMap<String, Vec<String>>,
     pub toggles: ModuleToggles,
     pub proxy_port: u16,
 }
@@ -27,6 +33,8 @@ impl Default for AppConfig {
         Self {
             endpoint: EndpointConfig::default(),
             remember_api_key: false,
+            keys: HashMap::new(),
+            hidden: HashMap::new(),
             toggles: ModuleToggles::default(),
             proxy_port: 8765,
         }
@@ -73,6 +81,9 @@ pub struct StoredTurn {
     /// The first explanation and its check, when the model wrote another for the changes.
     #[serde(default)]
     pub first_reply: Option<(String, Option<NumberCheck>)>,
+    /// What the model said before CGRM ran, when it answered first.
+    #[serde(default)]
+    pub answered: Option<Answered>,
 }
 
 impl StoredTurn {
@@ -104,6 +115,7 @@ impl StoredTurn {
             compare_off_check: None,
             edited: None,
             first_reply: None,
+            answered: out.answered,
         }
     }
 }
@@ -147,10 +159,17 @@ pub fn save_config_to(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     let mut sanitized = cfg.clone();
     if !sanitized.remember_api_key {
         sanitized.endpoint.api_key.clear();
+        sanitized.keys.clear();
     }
     let json = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     fs::write(dir.join("config.json"), json).map_err(|e| format!("Failed to write config: {e}"))
+}
+
+/// Programs that open a ZIP put its files in the temporary folder, and delete them afterwards.
+pub fn is_temporary(program: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(program).starts_with(real(&env::temp_dir()))
 }
 
 pub fn load_config() -> AppConfig {
@@ -279,7 +298,9 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.endpoint.api_key = "sk-secret-123".into();
         cfg.remember_api_key = false;
+        cfg.keys.insert("https://openrouter.ai".into(), "sk-secret-456".into());
         save_config_to(&dir, &cfg).expect("save cfg");
+        assert!(!fs::read_to_string(dir.join("config.json")).unwrap().contains("sk-secret"));
         let loaded = load_config_from(&dir);
         assert_eq!(loaded.endpoint.api_key, "");
 
@@ -328,6 +349,7 @@ mod tests {
                 compare_off_check: None,
                 edited: None,
                 first_reply: None,
+                answered: None,
             }],
             calculations: Vec::new(),
         };

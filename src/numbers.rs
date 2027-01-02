@@ -14,13 +14,15 @@ const EPS: f64 = 1e-9;
 pub struct Known {
     pub value: f64,
     pub dims: Option<Dims>,
+    /// How far from `value` the true one can be, as a part of it. The backpacks that measure round what they give.
+    pub loose: f64,
 }
 
 impl Known {
     /// A value of an engine. CGRM writes SI units, and the backpacks the ones of their trade, such as mm and g.
     pub fn engine(value: f64, unit: Option<&str>) -> Self {
         let spec = unit.and_then(|u| parse_unit(u).ok());
-        Self { value: value * spec.as_ref().map_or(1.0, |s| s.scale), dims: spec.map(|s| s.dims) }
+        Self { value: value * spec.as_ref().map_or(1.0, |s| s.scale), dims: spec.map(|s| s.dims), loose: 0.0 }
     }
 }
 
@@ -65,7 +67,7 @@ struct Unit {
 pub struct Written {
     pub text: String,
     /// The digits alone, without sign, exponent or unit.
-    digits: String,
+    pub digits: String,
     readings: Vec<(f64, f64)>,
     /// The values between the commas, in case they are a list.
     parts: Vec<f64>,
@@ -77,7 +79,7 @@ pub struct Written {
 
 impl Written {
     /// Small whole numbers count steps, exponents and factors, so only the rest is compared.
-    fn is_worth_comparing(&self) -> bool {
+    pub fn is_worth_comparing(&self) -> bool {
         let year = self.unit.is_none() && !self.precise && (1500.0..2100.0).contains(&self.readings[0].0);
         !year && (self.precise || self.long || self.unit.is_some())
     }
@@ -95,16 +97,58 @@ impl Written {
         })
     }
 
+    /// Whether both are written with a unit of the same quantity, or both with none.
+    pub fn same_kind(&self, other: &Written) -> bool {
+        self.unit.as_ref().map(|u| u.dims) == other.unit.as_ref().map(|u| u.dims)
+    }
+
+    /// Whether both can be the same quantity: 40 minutes is never so many s²/m³.
+    pub fn could_be(&self, known: &Known) -> bool {
+        let Some(unit) = &self.unit else { return true };
+        known.dims.is_none_or(|d| d == ZERO_DIMS || d == unit.dims)
+    }
+
+    /// Its value in the unit of `like`, such as `1 mm`, when it is one of those.
+    pub fn in_units_of(&self, like: &str) -> Option<f64> {
+        let like = scan(like).into_iter().next()?;
+        let (mine, unit) = (self.unit.as_ref()?, like.unit.as_ref()?);
+        (mine.dims == unit.dims).then(|| self.readings[0].0 * mine.scale / unit.scale)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.readings.iter().all(|(v, _)| *v == 0.0)
+    }
+
+    pub fn has_unit(&self) -> bool {
+        self.unit.is_some()
+    }
+
     pub fn matches(&self, known: &Known) -> bool {
-        let converted = |u: &Unit| self.shows((known.value - u.offset) / u.scale);
+        self.fits(known, |value| self.shows(value))
+    }
+
+    /// Like `matches`, with the last digit rounded as it should: 1.9526 is 1.953 and not 1.952.
+    pub fn is_rounded(&self, known: &Known) -> bool {
+        let close = |value: f64| self.readings.iter().any(|&(shown, step)| (value.abs() - shown).abs() <= step / 2.0 + EPS * value.abs().max(shown));
+        self.fits(known, |value| self.shows(value) && close(value))
+    }
+
+    fn fits(&self, known: &Known, exact: impl Fn(f64) -> bool) -> bool {
+        let shows = |value: f64| exact(value) || self.readings.iter().any(|(shown, _)| known.loose > 0.0 && (shown - value.abs()).abs() <= known.loose * value.abs());
+        let converted = |u: &Unit| shows((known.value - u.offset) / u.scale);
         match (&self.unit, known.dims) {
-            (None, _) => self.shows(known.value),
+            (None, _) => shows(known.value),
+            // A formula can give the percent or the degrees themselves, as in `100*0.357`. A small one may be a fraction or
+            // the radians, where the same digits would be another quantity.
+            (Some(u), None | Some(ZERO_DIMS)) if u.dims == ZERO_DIMS => {
+                let from = if u.scale == 0.01 { 1.0 } else { std::f64::consts::TAU };
+                converted(u) || (known.value.abs() > from && shows(known.value))
+            }
             (Some(u), Some(d)) if u.dims == d => converted(u),
-            (Some(u), None) if u.dims == ZERO_DIMS => converted(u),
             // The calculation was written without units, and the text adds them. A whole number may be a count, such
             // as the degrees of freedom of a fit, so it isn't converted.
             (Some(u), None | Some(ZERO_DIMS)) => {
-                self.shows(known.value) || (known.value.fract() != 0.0 && converted(u))
+                shows(known.value) || (known.value.fract() != 0.0 && converted(u))
             }
             _ => false,
         }
@@ -135,27 +179,44 @@ pub fn is_in(question: &[Written], value: f64, unit: Option<&str>) -> bool {
         .any(|(v, dims)| dims == Some(spec.dims) && [spec.offset, 0.0].iter().any(|o| same(v, value * spec.scale + o)))
 }
 
+/// The lengths of a question in mm, with the ones that share a unit written only once, as in "60 x 40 mm".
+pub fn lengths_in_mm(question: &[Written]) -> Vec<f64> {
+    let length = parse_unit("mm").map(|u| (u.dims, u.scale)).ok();
+    let units: Vec<f64> = question.iter().filter_map(|w| w.unit.filter(|u| length.is_some_and(|(dims, _)| u.dims == dims)).map(|u| u.scale)).collect();
+    let mut out = Vec::new();
+    for w in question {
+        for v in w.readings.iter().map(|r| r.0).chain(w.parts.iter().copied()) {
+            out.push(v);
+            out.extend(units.iter().filter_map(|scale| length.map(|(_, mm)| v * scale / mm)));
+        }
+    }
+    out
+}
+
 /// Compares the numbers of `text` with the results of the engine, its constants and the numbers of the question.
 pub fn compare(text: &str, results: &[Known], question: &[Written]) -> NumberCheck {
     let constants: Vec<Known> = CODATA_NAMES
         .iter()
         .filter_map(|name| lookup_codata(name))
-        .map(|c| Known { value: c.value, dims: Some(c.dims) })
+        .map(|c| Known { value: c.value, dims: Some(c.dims), loose: 0.0 })
         .collect();
     let mut check = NumberCheck::default();
     for number in &scan(text) {
         let copied = || {
             question.iter().flat_map(Written::si).any(|(value, dims)| match dims {
-                Some(_) => number.matches(&Known { value, dims }),
+                Some(_) => number.matches(&Known { value, dims, loose: 0.0 }),
                 None => number.shows(value),
             })
         };
+        // 3.1 % isn't pi.
+        let is_part = number.unit.as_ref().is_some_and(|u| u.dims == ZERO_DIMS);
+        let own = constants.iter().filter(|_| !is_part);
         let source = if !number.is_worth_comparing() {
             Source::Skipped
         } else if copied() {
             check.from_question += 1;
             Source::Question
-        } else if results.iter().chain(&constants).any(|k| number.matches(k)) {
+        } else if results.iter().chain(own).any(|k| number.matches(k)) {
             check.from_engine += 1;
             Source::Engine
         } else {
@@ -238,6 +299,24 @@ fn superscript(c: char) -> Option<char> {
         _ => None,
     })
 }
+
+/// Units that an answer writes in words and the engine only by their symbol.
+const WORDS: &[(&[&str], &str)] = &[
+    (&["gramo", "gramos", "gram", "grams"], "g"),
+    (&["kilo", "kilos", "kilogramo", "kilogramos", "kilogram", "kilograms"], "kg"),
+    (&["metro", "metros", "meter", "meters", "metre", "metres"], "m"),
+    (&["centímetro", "centímetros", "centimeter", "centimeters", "centimetre", "centimetres"], "cm"),
+    (&["milímetro", "milímetros", "millimeter", "millimeters", "millimetre", "millimetres"], "mm"),
+    (&["kilómetro", "kilómetros", "kilometer", "kilometers", "kilometre", "kilometres"], "km"),
+    (&["litro", "litros", "liter", "liters", "litre", "litres"], "L"),
+    (&["segundo", "segundos", "second", "seconds"], "s"),
+    (&["minuto", "minutos"], "min"),
+    (&["hora", "horas"], "h"),
+    (&["día", "días"], "days"),
+    (&["julio", "julios", "joule", "joules"], "J"),
+    (&["vatio", "vatios", "watt", "watts"], "W"),
+    (&["hercio", "hercios", "hertz"], "Hz"),
+];
 
 struct Scanner<'a> {
     c: &'a [char],
@@ -328,11 +407,29 @@ impl Scanner<'_> {
         value
     }
 
+    /// A unit in words, such as `kilogramos`. The ones with two words, such as `metros por segundo`, are left alone.
+    fn unit_in_words(&mut self) -> Option<(String, Unit)> {
+        let word = |from: usize| -> String { self.c[from.min(self.c.len())..].iter().take(16).take_while(|c| c.is_alphabetic()).flat_map(|c| c.to_lowercase()).collect() };
+        let name = word(self.i);
+        let end = self.i + name.chars().count();
+        let (_, symbol) = WORDS.iter().find(|(words, _)| words.contains(&name.as_str()))?;
+        let next = if self.at(end) == ' ' { word(end + 1) } else { String::new() };
+        if ["por", "per", "cuadrado", "cuadrados", "cúbico", "cúbicos", "squared", "cubed"].contains(&next.as_str()) {
+            return None;
+        }
+        let spec = parse_unit(symbol).ok()?;
+        self.i = end;
+        Some((name, Unit { scale: spec.scale, offset: 0.0, dims: spec.dims }))
+    }
+
     /// The unit that follows, in the words of the engine.
     fn unit(&mut self) -> Option<(String, Unit)> {
         let start = self.i;
         self.skip(&[' ', '\u{202f}', '\u{a0}', '{', '\\', '}', ')']);
         let from = self.i;
+        if let Some(found) = self.unit_in_words() {
+            return Some(found);
+        }
         let mut name = String::new();
         while self.i < from + 24 {
             let c = self.at(self.i);
@@ -412,6 +509,8 @@ fn read(digits: &str) -> Vec<(f64, f64)> {
         Some((sep, _)) if count('.') > 0 && count(',') > 0 => vec![parse(Some(sep))],
         Some((sep, _)) if count(sep) > 1 => vec![parse(None)],
         Some((',', 3)) if !digits.starts_with('0') => vec![parse(Some(',')), parse(None)],
+        // In Spanish 102.000 g are a hundred and two kilos. With one digit before, as in 2.416 s, it is a decimal.
+        Some(('.', 3)) if !digits.starts_with('0') && (digits.len() > 5 || digits.ends_with('0')) => vec![parse(Some('.')), parse(None)],
         Some((sep, _)) => vec![parse(Some(sep))],
     };
     readings.into_iter().flatten().collect()
@@ -563,6 +662,9 @@ mod tests {
         let results = [Known::engine(1.94, Some("m/s")), Known::engine(2.0, None), Known::engine(0.0024, None)];
         assert_eq!(compare("about 7.2 km/h", &results, &[]).unmatched, ["7.2 km/h"]);
         assert_eq!(compare("2.4 ms", &results, &[]).from_engine, 1);
+        // Nor are 1.05 radians 1.05 degrees, and a formula can give the degrees.
+        let turns = [Known::engine(1.05, Some("dimensionless")), Known::engine(36.9, Some("dimensionless"))];
+        assert_eq!(compare("1.05°, 60.2° and 36.9°", &turns, &[]).unmatched, ["1.05 °"]);
     }
 
     #[test]
@@ -584,6 +686,20 @@ mod tests {
         let known = [Known::engine(299792458.0, Some("m/s")), Known::engine(515.0, Some("m/s"))];
         for text in ["299,792,458 m/s", "299\u{202f}792\u{202f}458 m/s", "2.998·10⁸ m/s", "2.998e8 m/s", "299.792.458 m/s", "515 m/s", "0.515 km/s"] {
             assert!(compare(text, &known, &[]).unmatched.is_empty(), "{text}");
+        }
+        let solid = [Known::engine(102_000.0, Some("g")), Known::engine(37_770.0, Some("cm^3"))];
+        assert_eq!(compare("La pieza pesa **102.000 g** y su volumen es de 37.770 cm³.", &solid, &[]).from_engine, 2);
+        assert_eq!(compare("Pesa 103.000 g", &solid, &[]).unmatched, ["103.000 g"]);
+    }
+
+    #[test]
+    fn a_unit_can_be_a_word() {
+        let known = [Known::engine(1.4687, Some("kg")), Known::engine(763.41, Some("s"))];
+        for text in ["pesa 1469 gramos", "**1.47 kilogramos**", "tarda 12.72 minutos", "about 763.4 seconds"] {
+            assert_eq!(compare(text, &known, &[]).from_engine, 1, "{text}");
+        }
+        for (text, wrong) in [("pesa 1.47 gramos", "1.47 gramos"), ("va a 1.47 metros por segundo", "1.47")] {
+            assert_eq!(compare(text, &known[1..], &[]).unmatched, [wrong], "{text}");
         }
     }
 

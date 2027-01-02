@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { engineText, setLanguage } from "../ui/i18n.js";
-import { blocks, inline, markNumbers, plain, quantity, readNumber, resultLines, unitText } from "../ui/text.js";
+import { engineText, modelError, setLanguage, stepText } from "../ui/i18n.js";
+import { askedMeasure, blocks, inline, isCloud, markNumbers, orderModels, originOf, plain, quantity, readNumber, resultLines, unitText } from "../ui/text.js";
 
 const sources = (text) => inline(text).filter((t) => t.number).map((t) => [t.number, t.source]);
 
@@ -97,4 +97,84 @@ test("a margin that isn't exact comes with its range", () => {
   const wild = resultLines({ kind: "scalar", value: 1, err_rss: 0.33, unit: "1", nonlinear: { interval_95: [0.63, 2.4] } })[0];
   assert.equal(wild.bends.mean, null);
   assert.ok(!("bends" in resultLines({ kind: "scalar", value: 1, err_rss: 0.1 })[0]));
+});
+
+test("models that were tried go first, and the others keep their order", () => {
+  const list = ["b/x", "qwen2.5-coder:7b-base", "qwen3:4b", "a/y", "qwen2.5-coder:7b", "qwen3.5:4b", "qwen3.5-9b-generic-gpu"];
+  assert.deepEqual(orderModels(list).map((m) => m.id), ["qwen3.5-9b-generic-gpu", "qwen3.5:4b", "qwen2.5-coder:7b", "qwen3:4b", "b/x", "qwen2.5-coder:7b-base", "a/y"]);
+  assert.deepEqual(orderModels(list).filter((m) => m.tried).length, 4);
+});
+
+test("an address says whether the questions leave the house", () => {
+  for (const near of ["http://127.0.0.1:11434/v1", "localhost:1234", "http://192.168.1.20:8080", "http://my-pc:8080/v1", "http://[::1]:8080", "http://nas.local/v1", ""]) assert.equal(isCloud(near), false, near);
+  for (const far of ["https://openrouter.ai/api/v1", "generativelanguage.googleapis.com/v1beta/openai", "http://8.8.8.8:8080", "https://localhost.example.com"]) assert.equal(isCloud(far), true, far);
+  assert.equal(originOf("OpenRouter.ai/api/v1"), "https://openrouter.ai");
+  assert.equal(originOf("localhost:11434"), originOf("http://localhost:11434/v1/"));
+});
+
+test("what a server answers is told in plain words", () => {
+  const url = "http://127.0.0.1:1337/v1/chat/completions";
+  const jan = `HTTP 404 from ${url}: {"error":{"code":"model_not_found","message":"No running session found for model ''","param":"model","type":"invalid_request_error"}}`;
+  const cases = [
+    [jan, /no está en marcha/],
+    [`HTTP 404 from ${url}: {"error":{"message":"model \\"a\\" not found, try pulling it first"}}`, /no está en marcha/],
+    [`HTTP 401 from ${url}: {"error":{"message":"Invalid API key"}}`, /clave de API/],
+    [`HTTP 400 from ${url}: [{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}]`, /clave de API/],
+    [`HTTP 429 from ${url}: {"error":{"message":"Rate limit"}}`, /límite\. Rate limit$/],
+    [`HTTP 400 from ${url}: {"error":{"message":"the request exceeds the available context size"}}`, /demasiado larga/],
+    [`HTTP 502 from ${url}: <html>Bad gateway</html>`, /^127\.0\.0\.1:1337 contestó con el error 502\.$/],
+    [`Network error calling ${url}: ${url}: Connection Failed: Connect error: refused`, /Nada contesta en 127\.0\.0\.1:1337/],
+    [`Network error calling ${url}: timed out reading response`, /más de dos minutos/],
+    ["No model is chosen.", /elige un modelo/],
+  ];
+  setLanguage("es");
+  for (const [text, plainWords] of cases) {
+    assert.match(modelError(text), plainWords, text);
+    assert.doesNotMatch(modelError(text), /[{}]|HTTP|undefined/);
+  }
+  setLanguage("en");
+  assert.match(modelError(jan), /isn't running/);
+  assert.equal(modelError("The comparison stopped."), "The comparison stopped.");
+});
+
+test("the steps of a sheet are told in Spanish", () => {
+  setLanguage("es");
+  const steps = {
+    "Backpacks for this question: sci, canvas": "Mochilas para esta pregunta: cálculo, gráficas y dibujos",
+    "Round 1 of 3: the model writes its commands": "Ronda 1 de 3: el modelo escribe sus órdenes",
+    "The law that the model wrote: T = 2*pi*sqrt(L/g)": "La ley que escribió el modelo: T = 2*pi*sqrt(L/g)",
+    "Finished · Direct response (no <cgrm> commands emitted).": "El modelo no escribió ninguna orden",
+    'No command made the plot, with "op":"figure", so Lab asks the model for it': "Faltaba la gráfica, así que Lab se lo pidió al modelo",
+    "No command made the 3D solid, so Lab asks the model for it": "Faltaba la pieza, así que Lab se lo pidió al modelo",
+    "CGRM logic answered: follows": "CGRM contestó en lógica: Se deduce",
+    "CGRM solid answered: solid": null,
+    "3 of 4 numbers in the answer come from the engine or the conversation. Not found: 1.0 %.": "3 de 4 números de la respuesta salen del motor o de la conversación. No encontrados: 1.0 %.",
+  };
+  for (const [step, words] of Object.entries(steps)) if (words) assert.equal(stepText(step), words);
+  // Every step that Lab writes, as it is in the source
+  const source = ["orchestrator", "check"].map((f) => readFileSync(new URL(`../src/${f}.rs`, import.meta.url), "utf8").split("#[cfg(test)]\nmod tests")[0]).join("\n");
+  const starts = ["Backpacks for", "Round {", "The model ", "The check ", "CGRM gives", "CGRM could", "CGRM is off", "The question needs", "The commands could not", "Lab corrected", "Lab mended", "Lab doubts", "No command made", "The engine refused", "CGRM-Canvas drew", "CGRM-Sci calc", "CGRM {id}", "CGRM read"];
+  const code = source.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+  const written = [...code.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replaceAll('\\"', '"')).filter((x) => starts.some((s) => x.startsWith(s)) && !["The model wrote no explanation.", "The model wrote this command again."].includes(x));
+  assert.ok(written.length >= 17, `${written.length} steps`);
+  for (const step of written) {
+    const real = step.replace("{kind} in", "figure in").replace(/\{[^}]*\}/g, "3");
+    assert.notEqual(stepText(real), real, real);
+  }
+  setLanguage("en");
+  assert.equal(stepText("CGRM logic answered: follows"), "CGRM logic answered: follows");
+});
+
+test("the large number is the one that the question asks for", () => {
+  const forks = [["duration", "4 s"], ["strongest_frequency", "440 Hz"], ["other_frequencies", "444 Hz"], ["wavelength_in_air", "0.7795 m"]];
+  assert.deepEqual(askedMeasure("Dos diapasones de 440 Hz y 444 Hz. ¿Cuántas pulsaciones por segundo oiré?", "audio", forks), ["beats", "4", ""]);
+  assert.deepEqual(askedMeasure("¿Cuál es la frecuencia más fuerte?", "audio", forks), ["strongest_frequency", "440", "Hz"]);
+  assert.equal(askedMeasure("Haz el sonido de dos diapasones de 440 Hz y 444 Hz", "audio", forks), null);
+  assert.equal(askedMeasure("How many beats per second do I hear?", "audio", forks.slice(0, 2)), null, "with one frequency there are none");
+  assert.equal(askedMeasure("Play it at 90 beats per minute", "audio", forks), null);
+  assert.equal(askedMeasure("An ambulance passes by. What frequency do I hear?", "audio", forks), null);
+  const plate = [["mass", "186.2 g"], ["volume", "50.29 cm³"], ["size_xyz", "44 × 48 × 44 mm"]];
+  assert.deepEqual(askedMeasure("How much does it weigh?", "solid", plate), ["mass", "186.2", "g"]);
+  assert.deepEqual(askedMeasure("¿Qué volumen tiene?", "solid", plate), ["volume", "50.29", "cm³"]);
+  assert.equal(askedMeasure("Haz una taza en 3D", "solid", plate), null);
 });

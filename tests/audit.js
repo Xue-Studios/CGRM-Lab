@@ -19,8 +19,23 @@
   };
 
   if (document.documentElement.scrollWidth > innerWidth + 1) problems.push(`the page is ${document.documentElement.scrollWidth} px wide in ${innerWidth}`);
+  const page = document.scrollingElement;
+  if (page.scrollHeight > innerHeight + 1 || page.scrollTop) problems.push(`the page scrolls: it is ${page.scrollHeight} px tall in ${innerHeight}, and is at ${page.scrollTop}`);
   const main = document.querySelector("#main");
   if (main.scrollWidth > main.clientWidth + 1) problems.push(`the sheet is ${main.scrollWidth} px wide in ${main.clientWidth}`);
+
+  const frame = main.getBoundingClientRect();
+  const edges = new Set([...main.querySelectorAll(":scope > .sheet")].map((e) => Math.round(e.getBoundingClientRect().left)));
+  if (edges.size > 1) problems.push(`the questions of the sheet start at ${[...edges].join(" and ")} px`);
+  for (const sheet of document.querySelectorAll(".sheet, .start")) {
+    const r = sheet.getBoundingClientRect();
+    const [left, right] = [r.left - frame.left, frame.left + main.clientWidth - r.right].map(Math.round);
+    if (Math.abs(left - right) > 2) problems.push(`not in the center: ${left} px on the left and ${right} on the right of ${name(sheet)}`);
+  }
+
+  const groups = [...document.querySelectorAll(".examples > section")].map((e) => e.getBoundingClientRect());
+  const different = (side) => new Set(groups.map((r) => Math.round(r[side]))).size;
+  if (different("left") > 1 && different("top") > 1) problems.push("the columns of the start don't begin at the same height");
 
   const texts = [];
   for (const el of root.querySelectorAll("*")) {
@@ -34,7 +49,8 @@
     const ratio = (a + 0.05) / (b + 0.05);
     if (ratio < 4.5 && !el.disabled) problems.push(`contrast ${ratio.toFixed(1)}: ${name(el)}`);
     if (field) {
-      if (el.scrollWidth > el.clientWidth + 1 && el.tagName === "INPUT") problems.push(`cut field: ${name(el)}`);
+      // An address can be longer than any narrow window, and its field scrolls.
+      if (el.scrollWidth > el.clientWidth + 1 && el.tagName === "INPUT" && el.id !== "address") problems.push(`cut field: ${name(el)}`);
       continue;
     }
     for (const node of own) {
@@ -46,9 +62,9 @@
         const box = el.getBoundingClientRect();
         if (style.overflowY === "hidden" && r.bottom > box.bottom + 2) continue; // the lines that a summary leaves out
         if (r.right > box.right + 2 && style.display !== "inline" && !scroller(el)) problems.push(`outside its box: ${name(el)}`);
-        // A long list of sheets scrolls inside its column: what is below its edge can't be seen.
-        const list = el.closest("nav")?.getBoundingClientRect();
-        if (list && r.top > list.bottom - 2) continue;
+        // A long list of sheets or models scrolls inside its box: what is past its edges can't be seen.
+        const list = el.closest("nav, .models")?.getBoundingClientRect();
+        if (list && (r.top > list.bottom - 2 || r.bottom < list.top + 2)) continue;
         texts.push([r, el]);
       }
     }

@@ -56,5 +56,18 @@
   {"id": "z-wave-es", "question": "¿Qué longitud de onda tiene una señal de 2.4 GHz?", "op": "eval", "where": "/value", "near": 0.124914, "within": 0.001},
   {"id": "z-density-en", "question": "A ring weighs 7.72 g and takes up 0.40 cm^3. What is its density in kg/m^3?", "op": "eval", "where": "/value", "near": 19300, "within": 0.001},
   {"id": "z-parabola-es", "question": "Representa la función y = x**2 - 4*x + 3 entre x = -1 y x = 5.", "op": "figure", "where": "/ok", "is": true},
-  {"id": "z-atom-en", "question": "Draw a diagram of an atom with a nucleus and three electrons on one ring.", "op": "canvas", "where": "/ok", "is": true}
+  {"id": "z-atom-en", "question": "Draw a diagram of an atom with a nucleus and three electrons on one ring.", "op": "canvas", "where": "/ok", "is": true},
+  {"id": "ask-cave-es", "question": "Cae una gota en una cueva. Quiero sentirlo con los oídos, no leerlo.", "op": "audio", "where": "/ok", "is": true},
+  {"id": "ask-die-en", "question": "I want a plain steel cube of 16 mm that I can hold in my hand. Give me the file to make it.", "op": "solid", "where": "/mass/value", "near": 32.15, "within": 0.03},
+  {"id": "ask-order-es", "question": "Ana llegó antes que Luis, Eva llegó después de Luis y Teo llegó el primero. ¿Quién llegó el último?", "op": "csp", "where": "/ok", "is": true},
+  {"id": "plain-virus-es", "question": "¿Qué diferencia hay entre un virus y una bacteria?", "op": "none"},
+  {"id": "plain-email-en", "question": "Write a short email to my landlord about a leak under the sink.", "op": "none"},
+  {"id": "plain-vivaldi-es", "question": "¿Quién compuso Las cuatro estaciones?", "op": "none"},
+  {"id": "drop-es", "question": "como suena una gota de agua al caer en un cuarto acustico?", "op": "audio", "where": "/ok", "is": true, "writes": ["exp("]},
+  {"id": "wind-en", "question": "Let me hear the wind in a forest at night.", "op": "audio", "where": "/ok", "is": true, "writes": ["noise", "fbm"]},
+  {"id": "idiom-es", "question": "Me suena que Cervantes murió en 1616, ¿es así?", "op": "none"},
+  {"id": "pendulum-es", "question": "Medí una oscilación de un péndulo con siete longitudes.\nL = 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0 m\nT = 1.20, 1.35, 1.47, 1.63, 1.74, 1.86, 1.97 s, cada uno ± 0.01 s\nAjusta una recta a T**2 frente a L, calcula g con su incertidumbre y dibuja la gráfica con los datos, la recta y sus residuos.", "op": "eval", "where": "/value", "near": 9.71, "within": 0.02, "reply": ["9.7", "9,7"]},
+  {"id": "law-spring-es", "question": "Colgué cinco masas de un muelle y medí el periodo de cada una.\nm = 0.1, 0.2, 0.3, 0.4, 0.5 kg\nT = 0.40, 0.56, 0.69, 0.79, 0.89 s, cada uno ± 0.01 s\nAjusta una recta a T**2 frente a m, calcula la constante del muelle k y dibuja la gráfica con los residuos.", "op": "eval", "where": "/value", "near": 25, "within": 0.05},
+  {"id": "law-fall-en", "question": "A ball falls from rest. h = 0.5, 1, 1.5, 2, 2.5 m and t = 0.32, 0.45, 0.55, 0.64, 0.71 s, each +/- 0.01 s. Fit a line to t**2 against h, find g, and plot it with its residuals.", "op": "eval", "where": "/value", "near": 9.9, "within": 0.04},
+  {"id": "law-capacitor-en", "question": "I charged a capacitor to V = 2, 4, 6, 8 V and measured the energy it stores: E = 0.21, 0.79, 1.82, 3.19 mJ, each +/- 0.02 mJ. Fit a line to E against V**2, find the capacitance C and plot it.", "op": "eval", "where": "/value", "near": 0.0001, "within": 0.03}
 ]

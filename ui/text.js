@@ -197,7 +197,70 @@ export function resultLines(result) {
 }
 
 /** What a person types: 1.5, 1,5 or 1.5e-3. NaN when it isn't a number. */
+// The models that were tried with all the backpacks, the best first. A list can have a hundred names.
+const TRIED = [/(^|\/)qwen3\.5[-:]9b/i, /(^|\/)qwen3\.5[-:]4b/i, /(^|\/)qwen2\.5-coder[-:]7b/i, /(^|\/)qwen3[-:]4b/i];
+
+/** The server of an address as a person writes it, such as https://openrouter.ai. Each one keeps its own key. */
+export function originOf(address) {
+  let url = address.trim();
+  if (!url) return "";
+  const host = url.split("/")[0].toLowerCase();
+  if (!url.includes("://")) url = `${host.includes(":") || host === "localhost" ? "http" : "https"}://${url}`;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url.toLowerCase();
+  }
+}
+
+/** Whether what is sent to an address leaves the house. */
+export function isCloud(address) {
+  const host = originOf(address).replace(/^\w+:\/\//, "").replace(/:\d+$/, "");
+  if (!host || host.startsWith("[") || !host.includes(".")) return false;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return !/^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(host);
+  return !/\.(local|localhost)$/.test(host);
+}
+
+export function orderModels(models) {
+  const place = (id) => (/base/i.test(id) ? -1 : TRIED.findIndex((p) => p.test(id)));
+  return models.map((id) => ({ id, place: place(id) })).sort((a, b) => (a.place < 0 ? 9 : a.place) - (b.place < 0 ? 9 : b.place))
+    .map((m) => ({ id: m.id, tried: m.place >= 0 }));
+}
+
 export function readNumber(text) {
   const t = text.trim().replace(/−/g, "-").replace(/^([^.,]*),([^.,]*)$/, "$1.$2");
   return /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(t) ? Number(t) : NaN;
+}
+
+// What a question asks of a sound or a solid, and the words that ask for it.
+const MEASURES = {
+  audio: [
+    ["strongest_frequency", /frecuencia|frequency|\bpitch\b/],
+    ["wavelength_in_air", /longitud de onda|wavelength/],
+  ],
+  solid: [
+    ["mass", /\bmasa\b|\bpesa|\bpeso\b|gramos|\bmass\b|weigh|\bgrams\b/],
+    ["volume", /volumen|volume|\bcm3\b|cm³/],
+    ["size_xyz", /tamaño|qué medidas|how big|what size/],
+  ],
+};
+const BEATS = /pulsaciones|batidos?\b|batimiento|\bbeats?\b/;
+const IN_NOTES = /por minuto|per minute|\bbpm\b/;
+// What passes by has a pitch that changes, so its strongest one answers nothing.
+const PASSES = /doppler|siren|ambulanc/;
+
+/** The measure that the question asks for: [name, value, unit]. Nothing, when it asks for another thing. */
+export function askedMeasure(question, pack, items) {
+  const low = question.toLowerCase();
+  const all = new Map(items);
+  const first = (x) => x.match(/^(.*\d\)?) (\D+)$/);
+  if (pack === "audio") {
+    const hertz = [all.get("strongest_frequency"), ...(all.get("other_frequencies")?.split(", ") || [])].map(parseFloat);
+    const beats = Math.round(Math.abs(hertz[0] - hertz[1]) * 10) / 10;
+    if (BEATS.test(low) && !IN_NOTES.test(low)) return hertz.length === 2 && beats > 0 && beats <= 30 ? ["beats", String(beats), ""] : null;
+    if (PASSES.test(low)) return null;
+  }
+  const name = MEASURES[pack]?.find(([key, words]) => all.has(key) && words.test(low))?.[0];
+  const found = name && first(all.get(name));
+  return found ? [name, found[1], found[2]] : null;
 }

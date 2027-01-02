@@ -15,8 +15,8 @@ base64 = "0.22"
 # Pinned: a new engine can change a number, so it has to be a visible change here.
 cgrm = { git = "https://github.com/Xue-Studios/CGRM.git", rev = "b195796f64deacda94a4e5d73416fc4c5bf4e1bc" }
 # Without its own copy of the engine: Lab passes the one above.
-cgrm-figure = { git = "https://github.com/Xue-Studios/CGRM-Canvas.git", rev = "e71fa132f67a8ee8b36e9bdae17b47a7a0642aee", default-features = false }
-cgrm-3d = { git = "https://github.com/Xue-Studios/CGRM-3D.git", rev = "ba82f8cd079a44a0553d35448ee71d7744c34cad" }
+cgrm-figure = { git = "https://github.com/Xue-Studios/CGRM-Canvas.git", rev = "f519b0728d6b6f85407587cdc75d1233d1b2c2ca", default-features = false }
+cgrm-3d = { git = "https://github.com/Xue-Studios/CGRM-3D.git", rev = "9d0eb599afc62814e4638b36c1776ff3e0e8d40d" }
 cgrm-audio = { git = "https://github.com/Xue-Studios/CGRM-Audio.git", rev = "edffb2542d980686aa80085fb2144af8bd2a9dde" }
 cgrm-inverse = { git = "https://github.com/Xue-Studios/CGRM-Inverse.git", rev = "7c02aa950112254bb4cc6955640f0cc90e0ff5d3" }
 cgrm-logic = { git = "https://github.com/Xue-Studios/CGRM-Logic.git", rev = "f43cc7b16894da6b191a3ee587104e32d43eadea" }

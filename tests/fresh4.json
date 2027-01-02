@@ -1,0 +1,146 @@
+[
+ {
+  "id": "k-growth-es",
+  "question": "Un cultivo tiene 30000 bacterias y crece un 18 % cada hora. ¿Cuántas hay después de 9 horas?",
+  "op": "eval",
+  "by_hand": "133064"
+ },
+ {
+  "id": "k-charge-en",
+  "question": "An invented law says V = E*(1 - exp(-t/k)), with E = 24 V, t = 3.5 s and k = 2.2 s. What is V?",
+  "op": "eval",
+  "by_hand": "19.110 V"
+ },
+ {
+  "id": "k-law-es",
+  "question": "Una ley inventada dice W = b*n/s, con b = 2.45 ± 0.03, n = 7.3 ± 0.2 y s = 0.62 ± 0.01, sin unidades. Calcula W con su incertidumbre.",
+  "op": "eval",
+  "by_hand": "28.847 ± 0.983 (adding the margins, 1.609)"
+ },
+ {
+  "id": "k-slope-en",
+  "question": "These points have no units: x = 2, 4, 6, 8, 10 and y = 9.7, 8.1, 6.2, 4.4, 2.3. Fit a straight line to all of them. What is its slope?",
+  "op": "eval",
+  "by_hand": "-0.925"
+ },
+ {
+  "id": "k-tank-es",
+  "question": "Una pecera mide 55 cm de largo, 35 cm de ancho y 40 cm de alto. Se llena hasta el 90 % con un grifo que echa 0.11 litros por segundo. ¿Cuántos minutos tarda?",
+  "op": "eval",
+  "by_hand": "10.5 min"
+ },
+ {
+  "id": "k-price-en",
+  "question": "A price goes up 25 %, then down 20 %, then down 10 %. By what percent is the final price below the first one?",
+  "op": "eval",
+  "by_hand": "10 %"
+ },
+ {
+  "id": "k-trip-es",
+  "question": "Un tren recorre 90 km a 60 km/h y vuelve por la misma vía a 90 km/h. ¿Cuál es su velocidad media en todo el viaje?",
+  "op": "eval",
+  "by_hand": "72 km/h"
+ },
+ {
+  "id": "k-spread-en",
+  "question": "Six eggs weigh 3.14, 3.52, 2.97, 3.31, 3.08 and 3.44 in some old unit. What are their mean and their sample standard deviation?",
+  "op": "eval",
+  "by_hand": "3.243 and 0.215"
+ },
+ {
+  "id": "k-root-en",
+  "question": "Which real number x makes x**3 + 2*x = 20? Give it with three decimals.",
+  "op": "eval",
+  "by_hand": "2.470 (2.46955)"
+ },
+ {
+  "id": "k-peak-es",
+  "question": "¿Cuál es el valor más alto de y = x*exp(-x/3) para x mayor que 0, y en qué x está?",
+  "op": "eval",
+  "by_hand": "1.1036 at x = 3"
+ },
+ {
+  "id": "k-orders-es",
+  "question": "¿De cuántas maneras se pueden poner en fila A, B, C, D y E si A no puede ir la primera y B no puede ir la última?",
+  "op": "eval",
+  "by_hand": "78"
+ },
+ {
+  "id": "k-teams-en",
+  "question": "From nine people we choose a team of four. Ana and Bo refuse to be in it together. How many teams are possible?",
+  "op": "eval",
+  "by_hand": "105"
+ },
+ {
+  "id": "k-zorps-es",
+  "question": "Algunos zorps son azules. Todo lo azul pesa poco. ¿Se deduce que algunos zorps pesan poco?",
+  "op": "entails",
+  "by_hand": "yes"
+ },
+ {
+  "id": "k-lamp-en",
+  "question": "If the lamp is on, somebody is home. If somebody is home, the gate is open. The gate is open. Does it follow that the lamp is on?",
+  "op": "entails",
+  "by_hand": "no"
+ },
+ {
+  "id": "k-key-es",
+  "question": "O la llave está en el cajón o está en el abrigo. Si está en el abrigo, Ana salió sin ella. Ana no salió sin ella. ¿Se deduce que la llave está en el cajón?",
+  "op": "entails",
+  "by_hand": "yes"
+ },
+ {
+  "id": "k-tasks-en",
+  "question": "Task A takes 3 days. B (5 days) and C (2 days) need A. D (6 days) needs C. E (4 days) needs B and D. F (3 days) needs D. G (2 days) needs E and F. What is the least number of days for all of them?",
+  "op": "schedule",
+  "by_hand": "17 days"
+ },
+ {
+  "id": "k-route-es",
+  "question": "Hay estos caminos, en km: Mar-Nel 4, Mar-Oto 9, Nel-Oto 3, Nel-Pia 8, Oto-Pia 2, Oto-Rex 9, Pia-Rex 5, Pia-Sol 11, Rex-Sol 3. ¿Cuál es el camino más corto de Mar a Sol y cuánto mide?",
+  "op": "graph",
+  "by_hand": "Mar, Nel, Oto, Pia, Rex, Sol: 17 km"
+ },
+ {
+  "id": "k-queue-en",
+  "question": "Otto is first in a queue of five. Max is right behind Nora. Lia is somewhere behind Max. Pau is not the last one, and he is somewhere behind Max too. What is the order?",
+  "op": "csp",
+  "by_hand": "Otto, Nora, Max, Pau, Lia"
+ },
+ {
+  "id": "k-washer-es",
+  "question": "Haz en 3D una arandela de acero de 36 mm de diámetro por fuera, 17 mm por dentro y 3 mm de grueso. ¿Cuánto pesa?",
+  "op": "solid",
+  "by_hand": "18.6 to 18.8 g (7.85 to 7.93 g/cm3)"
+ },
+ {
+  "id": "k-bracket-en",
+  "question": "Make a 3D bracket in one piece: a block of 60 x 20 x 10 mm lying down, and on top of one of its ends a block of 20 mm x 10 mm and 40 mm tall. What is its total volume in cm3?",
+  "op": "solid",
+  "by_hand": "20 cm3"
+ },
+ {
+  "id": "k-pipe-es",
+  "question": "Un tubo redondo mide 50 mm de diámetro por fuera, 44 mm por dentro y 120 mm de largo. Enséñamelo en 3D. ¿Cuántos cm3 de material tiene?",
+  "op": "solid",
+  "by_hand": "53.156 cm3"
+ },
+ {
+  "id": "k-bubble-en",
+  "question": "A solid cube of 40 mm has a round empty bubble of 15 mm radius in its middle. Show it in 3D. How many cm3 of material does it have?",
+  "op": "solid",
+  "by_hand": "49.863 cm3"
+ },
+ {
+  "id": "k-forks-es",
+  "question": "Haz el sonido de dos flautas de 512.4 Hz y 507.7 Hz juntas durante 3 segundos. ¿Cuántos batidos por segundo hay?",
+  "op": "audio",
+  "by_hand": "4.7"
+ },
+ {
+  "id": "k-fifth-en",
+  "question": "Let me hear a tone seven semitones above 110 Hz, in equal temperament, for 2 seconds. What is its frequency?",
+  "op": "audio",
+  "by_hand": "164.81 Hz"
+ }
+]

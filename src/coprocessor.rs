@@ -13,6 +13,7 @@ use crate::audio_pack::AudioPack;
 use crate::backpack::{Doubt, PackModule, View};
 use crate::canvas_dsl::{render_canvas_with_labels, CanvasLabel, CanvasRender};
 use crate::figure;
+use crate::llm_client::ChatMsg;
 use crate::logic_pack::LogicPack;
 use crate::picture_pack::PicturePack;
 use crate::sci_module::{asks_to_calculate, CgrmSciModule, WORKED};
@@ -61,6 +62,8 @@ pub struct TurnContext {
     pub latest_figure: Option<(Value, Figure)>,
     /// What the sheet shows for the last command of a backpack.
     pub view: Option<View>,
+    /// The names that the model gave to the gravity that it calculates, which here is g.
+    pub own_gravity: Vec<String>,
 }
 
 impl TurnContext {
@@ -73,6 +76,7 @@ impl TurnContext {
             round_start: 0,
             latest_figure: None,
             view: None,
+            own_gravity: Vec::new(),
         }
     }
 
@@ -92,8 +96,9 @@ pub trait Coprocessor: Send + Sync {
         Vec::new()
     }
     fn execute_cmd(&self, ctx: &mut TurnContext, cmd: &Value) -> Option<Value>;
-    /// Why a command that worked may not be what the question asks for.
-    fn doubt(&self, _command: &Value, _result: &Value, _question: &str) -> Option<Doubt> {
+    /// Why a command that worked may not be what the question asks for. Its result is the last one of `results`, after
+    /// those of the commands before it.
+    fn doubt(&self, _command: &Value, _results: &[Value], _question: &str) -> Option<Doubt> {
         None
     }
 }
@@ -139,9 +144,9 @@ impl Coprocessor for CgrmCanvasModule {
         CANVAS_SPEC.to_string()
     }
 
-    fn doubt(&self, _: &Value, result: &Value, _: &str) -> Option<Doubt> {
+    fn doubt(&self, _: &Value, results: &[Value], _: &str) -> Option<Doubt> {
         let missing = |w: &&str| w.contains("can't be seen") || w.contains("nothing can be seen") || w.contains("has one color");
-        let text = result["warnings"].as_array()?.iter().filter_map(Value::as_str).find(missing)?;
+        let text = results.last()?["warnings"].as_array()?.iter().filter_map(Value::as_str).find(missing)?;
         Some(Doubt { key: "doubt_unseen", text: format!("The drawing lacks something. {text}") })
     }
 
@@ -196,30 +201,173 @@ impl Coprocessor for CgrmCanvasModule {
     }
 }
 
+/// A figure refuses a number in its words, because nobody calculated it. The 2 of "T^2 (s^2)" is part of a name: T² (s²).
+fn powers_in_words(code: &str) -> String {
+    const SMALL: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    let (mut out, mut in_words) = (String::with_capacity(code.len()), false);
+    let mut rest = code;
+    while let Some(c) = rest.chars().next() {
+        in_words ^= c == '"';
+        let power = rest.strip_prefix("**").or(rest.strip_prefix('^')).filter(|_| in_words && out.ends_with(char::is_alphabetic));
+        let digit = power.and_then(|p| p.chars().next()?.to_digit(10)).filter(|_| !power.is_some_and(|p| p[1..].starts_with(|c: char| c.is_ascii_digit())));
+        if let (Some(power), Some(digit)) = (power, digit) {
+            out.push(SMALL[digit as usize]);
+            rest = &power[1..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn with_code(cmd: &Value, code: String) -> Value {
+    let mut better = cmd.clone();
+    better["code"] = json!(code);
+    better
+}
+
+/// The code of a figure without the results of `show` that use a name, or nothing when the name isn't there.
+fn without_shown(code: &str, name: &str) -> Option<String> {
+    let start = code.find("show(")?;
+    let end = start + code[start..].find(')')?;
+    let uses = |arg: &&str| arg.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+    let args: Vec<&str> = code[start + 5..end].split(',').map(str::trim).collect();
+    let left: Vec<&str> = args.iter().copied().filter(|a| !uses(a)).collect();
+    if left.len() == args.len() {
+        return None;
+    }
+    let shown = if left.is_empty() { String::new() } else { format!("show({})", left.join(", ")) };
+    let code = format!("{}{shown}{}", &code[..start], &code[end + 1..]);
+    Some(code.split(';').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; "))
+}
+
+/// What a formula gives a name to: `f` and `g` in `f = fit_line(x, y); g = 2*f_slope`.
+fn named(code: &str) -> impl Iterator<Item = &str> {
+    code.split(';').filter_map(|s| s.split_once('=')).map(|(name, _)| name.trim())
+}
+
+fn has_word(code: &str, word: &str) -> bool {
+    code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == word)
+}
+
+fn with_word(code: &str, word: &str, other: &str) -> String {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find(word) {
+        let end = at + word.len();
+        let whole = !rest[..at].ends_with(in_word) && !rest[end..].starts_with(in_word);
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { other } else { word });
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// g_0, g_calc, g_0_exp and the like.
+fn is_own_gravity(name: &str) -> bool {
+    const ENDS: &[&str] = &["calc", "calculated", "calculada", "exp", "experimental", "est", "fit", "measured", "medida", "result", "value", "val"];
+    let rest = ["g_0", "g0", "g"].iter().find_map(|start| name.strip_prefix(start));
+    name != "g" && rest.is_some_and(|r| r.is_empty() || r.strip_prefix('_').is_some_and(|end| ENDS.contains(&end)))
+}
+
+/// A command with its calculated gravity called g. Small models call it g_0, which is a constant of CGRM: the
+/// calculation was refused, the plot showed 9.81, and after the correction the sheet had two values of g.
+fn own_names(ctx: &mut TurnContext, cmd: &Value) -> Option<Value> {
+    let code = cmd["code"].as_str().filter(|_| cmd["op"] == "eval" || cmd["op"] == "figure")?;
+    let gives_g = |from: usize| ctx.commands[from..].iter().any(|c| c["op"] == "eval" && c["code"].as_str().is_some_and(|c| named(c).any(|n| n == "g")));
+    // A g that the question gives, or that the model already has, is another one.
+    let taken = has_word(code, "g")
+        || ctx.commands.iter().any(|c| c["op"] == "assert" && c["s"] == "g")
+        || gives_g(if ctx.own_gravity.is_empty() { 0 } else { ctx.round_start });
+    let new = named(code).find(|n| is_own_gravity(n)).filter(|n| cmd["op"] == "eval" && !taken && !ctx.own_gravity.iter().any(|o| o == n));
+    if let Some(name) = new {
+        ctx.own_gravity.push(name.to_string());
+    }
+    let better = ctx.own_gravity.iter().fold(code.to_string(), |code, name| with_word(&code, name, "g"));
+    (better != code).then(|| with_code(cmd, better))
+}
+
+/// A plot of a fit that shows CGRM's constant g_0 where the gravity of those data should be.
+fn shows_a_constant(ctx: &TurnContext, cmd: &Value) -> Option<Value> {
+    let code = cmd["code"].as_str().filter(|_| cmd["op"] == "figure")?;
+    let shown = code.split_once("show(")?.1.split(')').next()?;
+    let calculated = |c: &Value| c["op"] == "eval" && c["code"].as_str().is_some_and(|c| c.contains("fit_line("));
+    if !has_word(shown, "g_0") || has_word(shown, "g") || !ctx.commands.iter().any(calculated) {
+        return None;
+    }
+    Some(json!({
+        "ok": false,
+        "code": "ERR_FIGURE_DATA",
+        "error": "g_0 is a constant of CGRM, 9.80665 m/s^2, so the plot would not show the gravity of these data.",
+        "hint": "Show the name of the gravity that you calculated from the fit, as in show(g in m/s^2)."
+    }))
+}
+
+/// `show(g, "m/s^2")` as `show(g in m/s^2)`, if there is one.
+fn units_in_show(code: &str) -> Option<String> {
+    let start = code.find("show(")? + 5;
+    let end = start + code[start..].find(')')?;
+    let mut args: Vec<String> = Vec::new();
+    for arg in code[start..end].split(',').map(str::trim) {
+        let unit = arg.trim_matches('"').replace('²', "^2").replace('³', "^3");
+        match args.last_mut().filter(|last| (arg.starts_with('"') || arg.contains('/')) && !arg.contains(" in ") && !last.contains(" in ")) {
+            Some(last) => *last = format!("{last} in {unit}"),
+            None => args.push(arg.to_string()),
+        }
+    }
+    let better = format!("{}{}{}", &code[..start], args.join(", "), &code[end..]);
+    (better != code).then_some(better)
+}
+
 /// A model that corrects itself sends all its commands again, so the round comes first. If it sent only the
 /// figure, the whole turn has what it needs.
 fn draw_figure(ctx: &mut TurnContext, cmd: &Value) -> Value {
+    let mut cmd = cmd.clone();
+    if let Some(code) = cmd["code"].as_str().map(powers_in_words) {
+        cmd["code"] = json!(code);
+    }
+    let cmd = &cmd;
     let payload = |from: usize| Value::Array(ctx.commands[from..].iter().chain([cmd]).cloned().collect());
     let round = payload(ctx.round_start);
-    let drawn = figure::render(&round, figure::CARD_WIDTH).map(|f| (round, f)).or_else(|error| {
+    let drawn = figure::render(&round, figure::CARD_WIDTH).map(|f| (round, f)).or_else(|first| {
         let turn = payload(0);
-        figure::render(&turn, figure::CARD_WIDTH).map(|f| (turn, f)).map_err(|_| error)
+        figure::render(&turn, figure::CARD_WIDTH).map(|f| (turn, f)).map_err(|last| (first, last))
     });
-    match drawn {
+    let (first, last) = match drawn {
         Ok((payload, figure)) => {
             let mut summary = figure.summary();
             summary["kind"] = json!("figure");
             ctx.latest_figure = Some((payload, figure));
-            summary
+            return summary;
         }
-        Err(error) => {
-            let mut refused = error.to_json();
-            if refused["hint"].is_null() && cmd["code"].as_str().is_some_and(|c| c.contains('\'')) {
-                refused["hint"] = json!("Write formulas and names without quotes: curve(x*exp(-x), x, 0, 8). Only words go between double quotes.");
-            }
-            refused
-        }
+        Err((first, last)) => (first.to_json(), last.to_json()),
+    };
+    let (code, error) = (cmd["code"].as_str().unwrap_or_default(), last["error"].as_str().unwrap_or_default());
+    // show(g, "m/s^2") has one meaning only, and the engine writes it show(g in m/s^2).
+    if let Some(better) = units_in_show(code).filter(|_| error.starts_with("show takes")) {
+        return draw_figure(ctx, &with_code(cmd, better));
     }
+    // A plot with one result less is still the plot, if it says so.
+    let unknown = error.strip_prefix("Variable '").and_then(|e| e.split_once("' is not defined")).map(|(name, _)| name);
+    if let Some((name, better)) = unknown.and_then(|name| Some((name, without_shown(code, name)?))) {
+        let mut drawn = draw_figure(ctx, &with_code(cmd, better));
+        if let Some(notes) = drawn["notes"].as_array_mut() {
+            notes.push(json!(format!("The plot leaves out {name}, because nothing calculated it.")));
+        }
+        return drawn;
+    }
+    // With only the figure in the round, its own error would say that the data don't exist.
+    let mut refused = if ctx.round_start == ctx.commands.len() { last.clone() } else { first };
+    // Small models then ask for the unit that came out, and keep the formula that is wrong.
+    if refused["hint"].is_null() && refused["error"].as_str().is_some_and(|e| e.contains("which can't be shown in")) {
+        refused["hint"] = json!("If the unit you asked for is the right one, the formula of that result is wrong. If it uses a fit, the slope of fit_line(x, y) is y over x: write the law as y = (...)*x with that y and that x, and solve what multiplies x for the result. Send the corrected eval before the figure.");
+    }
+    if refused["hint"].is_null() && code.contains('\'') {
+        refused["hint"] = json!("Write formulas and names without quotes: curve(x*exp(-x), x, 0, 8). Only words go between double quotes.");
+    }
+    refused
 }
 
 /// Plots as a model should write them, for data and for a formula.
@@ -227,6 +375,14 @@ const PLOT_DATA: (&str, &str) = (
     "Draw these points with their best line: t = 0, 1, 2, 3 s and h = 5.1, 7, 8.8, 11.2 cm.",
     r#"[{"op":"assert","s":"t","r":"v","o":[0,1,2,3],"unit":"s"},{"op":"assert","s":"h","r":"v","o":[5.1,7,8.8,11.2],"unit":"cm"},{"op":"eval","code":"f = fit_line(t, h)"},{"op":"figure","code":"title(\"Height\"); plot(t, h, f); show(f_slope)"}]"#,
 );
+/// For a line through a power of the data, which is how a law becomes a line. Without the step in words, small models
+/// multiply by the slope where they should divide. They also copy the formula, so its result is nothing that they are
+/// often asked for: with a fall here, one gave the g of a pendulum as 2/slope, with the right unit.
+const PLOT_LAW: (&str, &str) = (
+    "A string d = 0.6 m long sounds at nu = 83, 118, 144, 167 Hz, each +/- 1 Hz, when a force F = 20, 40, 60, 80 N stretches it. Fit a line to nu**2 against F, find its linear density mu, and plot it with its residuals.",
+    r#"[{"op":"explain","text":"nu**2 against F: nu**2 = (1/(4*d**2*mu))*F, so slope = 1/(4*d**2*mu), and mu = 1/(4*d**2*slope)"},{"op":"assert","s":"d","r":"v","o":0.6,"unit":"m"},{"op":"assert","s":"F","r":"v","o":[20,40,60,80],"unit":"N"},{"op":"assert","s":"nu","r":"v","o":[83,118,144,167],"unit":"Hz","err":1},{"op":"eval","code":"nu2 = nu**2; f = fit_line(F, nu2)"},{"op":"eval","code":"mu = 1/(4*d**2*f_slope)"},{"op":"figure","code":"title(\"Force and frequency\"); plot(F, nu2, f); residuals(f); show(mu in g/m)"}]"#,
+);
+const OWN_LAW: &str = "- A line to y against x, in Spanish \"y frente a x\", is fit_line(x, y).\n- What a slope is equal to depends on the law. Before the fit, write in an explain step the law of MY question as y = (...)*x, with the y and the x of the fit and all its constants. What multiplies x is the slope: solve it for what I ask. The formula of an example is only for its own law.\n- g_0 is a constant of CGRM, so a gravity that you calculate is g.";
 const PLOT_CURVE: (&str, &str) = (
     "Plot y = 3 sin(2x) for x from 0 to 5.",
     r#"[{"op":"figure","code":"title(\"A sine\"); curve(3*sin(2*x), x, 0, 5)"}]"#,
@@ -241,6 +397,11 @@ pub fn asks_for_plot(prompt: &str) -> bool {
     ];
     let low = prompt.to_lowercase();
     WORDS.iter().any(|w| low.contains(w)) || needs_data_tools(prompt)
+}
+
+/// The same, for a question that asks to draw it. "The function of the heart" has those words and wants no plot.
+pub fn asks_for_plot_of(prompt: &str) -> bool {
+    CgrmCanvasModule.matches_prompt(prompt) && asks_for_plot(prompt)
 }
 
 pub struct ModuleRegistry {
@@ -283,6 +444,26 @@ impl ModuleRegistry {
         self.modules.iter().find(|m| m.ops().contains(&op)).map(|m| m.id())
     }
 
+    /// Whether a question starts from the one before, as "and with 450 Hz?" does.
+    pub fn goes_on(prompt: &str) -> bool {
+        const STARTS: &[&str] = &["y ", "¿y ", "ahora ", "con ", "pero ", "más ", "mas ", "and ", "now ", "with ", "but ", "what if ", "¿qué pasa si ", "que pasa si ", "qué pasa si "];
+        const AGAIN: &[&str] = &["hazlo ", "hazla ", "cámbia", "cambia ", "otra vez", "make it ", "change it", "again"];
+        const TALKS: &[&str] = &["por qué", "por que", "porque", "why", "gracias", "thank"];
+        let low = prompt.trim().to_lowercase().replace("against", "");
+        low.chars().count() < 160 && !TALKS.iter().any(|w| low.contains(w)) && (STARTS.iter().any(|w| low.starts_with(w)) || AGAIN.iter().any(|w| low.contains(w)))
+    }
+
+    /// The text that says which backpacks a question needs. "And with 450 Hz?" needs the ones of the question before.
+    pub fn routed(&self, history: &[ChatMsg], prompt: &str, toggles: &ModuleToggles) -> String {
+        if toggles.mode == RoutingMode::Auto && Self::goes_on(prompt) && self.active_ids_for_prompt(prompt, toggles).is_empty() {
+            let asked = |m: &&ChatMsg| m.role == "user" && !self.active_ids_for_prompt(&m.content, toggles).is_empty();
+            if let Some(before) = history.iter().rev().find(asked) {
+                return format!("{}\n{prompt}", before.content);
+            }
+        }
+        prompt.to_string()
+    }
+
     pub fn active_ids_for_prompt(&self, prompt: &str, toggles: &ModuleToggles) -> Vec<&'static str> {
         if toggles.mode == RoutingMode::Off {
             return Vec::new();
@@ -316,7 +497,12 @@ impl ModuleRegistry {
         let plots = active_ids.contains(&"sci") && active_ids.contains(&"canvas") && asks_for_plot(prompt);
         if plots {
             specs.push(format!("[Data plots and curves: use this and not canvas]\n{}", cgrm_figure::GUIDE.trim()));
-            examples.push(format!("Question: {}\n<cgrm>{}</cgrm>", PLOT_DATA.0, PLOT_DATA.1));
+            let power = ["**2", "^2", "²", "square", "cuadrado"].iter().any(|w| prompt.to_lowercase().contains(w));
+            let shown = if power && data { PLOT_LAW } else { PLOT_DATA };
+            if power && data {
+                specs.push(OWN_LAW.to_string());
+            }
+            examples.push(format!("Question: {}\n<cgrm>{}</cgrm>", shown.0, shown.1));
             examples.push(format!("Question: {}\n<cgrm>{}</cgrm>", PLOT_CURVE.0, PLOT_CURVE.1));
         } else if active_ids.contains(&"sci") && !brief {
             examples.push(format!("Example (math): <cgrm>{EXAMPLE}</cgrm>"));
@@ -354,9 +540,14 @@ impl ModuleRegistry {
         )
     }
 
-    pub fn doubt(&self, command: &Value, result: &Value, question: &str) -> Option<Doubt> {
-        let op = command["op"].as_str().filter(|_| result["ok"] == true)?;
-        self.modules.iter().find(|m| m.ops().contains(&op))?.doubt(command, result, question)
+    /// The commands that may not be what the question asks for, each with its place.
+    pub fn doubts(&self, commands: &[Value], results: &[Value], question: &str) -> Vec<(usize, Doubt)> {
+        let doubt = |(i, command): (usize, &Value)| {
+            let op = command["op"].as_str().filter(|_| results[i]["ok"] == true)?;
+            let found = self.modules.iter().find(|m| m.ops().contains(&op))?.doubt(command, &results[..=i], question)?;
+            Some((i, found))
+        };
+        commands.iter().take(results.len()).enumerate().filter_map(doubt).collect()
     }
 
     pub fn dispatch_command(
@@ -365,6 +556,17 @@ impl ModuleRegistry {
         enabled_ids: &[&'static str],
         cmd: &Value,
     ) -> Value {
+        let Some(own) = own_names(ctx, cmd) else {
+            return shows_a_constant(ctx, cmd).unwrap_or_else(|| self.run(ctx, enabled_ids, cmd));
+        };
+        let mut res = self.run(ctx, enabled_ids, &own);
+        if res["written"].is_null() {
+            res["written"] = own["code"].clone();
+        }
+        res
+    }
+
+    fn run(&self, ctx: &mut TurnContext, enabled_ids: &[&'static str], cmd: &Value) -> Value {
         let op = cmd.get("op").and_then(|v| v.as_str()).unwrap_or("");
         if op == "explain" {
             let txt = cmd.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -395,6 +597,47 @@ impl ModuleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_to_the_question_before_keeps_its_backpack() {
+        let reg = ModuleRegistry::default_scientific();
+        let auto = ModuleToggles::default();
+        let said = |content: &str| [ChatMsg { role: "user".into(), content: content.into() }, ChatMsg { role: "assistant".into(), content: "Done.".into() }];
+        let ids = |before: &str, prompt: &str| reg.active_ids_for_prompt(&reg.routed(&said(before), prompt, &auto), &auto);
+        assert!(ids("Haz el sonido de un diapasón de 440 Hz", "¿Y más grave?").contains(&"audio"));
+        assert!(ids("Make in 3D a steel cylinder", "Make it twice as long").contains(&"solid"));
+        assert!(ids("Haz el sonido de un diapasón de 440 Hz", "¿Y por qué se oye así?").is_empty());
+        assert!(ids("Haz el sonido de un diapasón de 440 Hz", "¿Qué libro me recomiendas?").is_empty());
+        assert!(ids("¿Qué libro me recomiendas?", "¿Y otro más corto?").is_empty());
+    }
+
+    #[test]
+    fn a_calculated_gravity_is_g_whatever_the_model_calls_it() {
+        let reg = ModuleRegistry::default_scientific();
+        let data = [json!({"op":"assert","s":"L","r":"v","o":[0.4,0.7,1.0],"unit":"m"}), json!({"op":"assert","s":"T","r":"v","o":[1.27,1.68,2.01],"unit":"s"})];
+        let run = |ctx: &mut TurnContext, op: &str, code: &str| reg.dispatch_command(ctx, &["sci", "canvas"], &json!({"op": op, "code": code}));
+        let fresh = || {
+            let mut ctx = TurnContext::new();
+            data.iter().for_each(|d| assert_eq!(reg.dispatch_command(&mut ctx, &["sci"], d)["ok"], true));
+            assert_eq!(run(&mut ctx, "eval", "T2 = T**2; f = fit_line(L, T2)")["ok"], true);
+            ctx
+        };
+        for name in ["g_0", "g_0_calc", "g_calc", "g0"] {
+            let mut ctx = fresh();
+            let g = run(&mut ctx, "eval", &format!("{name} = 4*pi**2/f_slope"));
+            assert_eq!((g["ok"].as_bool(), g["written"].as_str()), (Some(true), Some("g = 4*pi**2/f_slope")), "{g}");
+            let plot = run(&mut ctx, "figure", &format!("plot(L, T2, f); show({name} in m/s^2)"));
+            assert_eq!((plot["ok"].as_bool(), plot["written"].as_str()), (Some(true), Some("plot(L, T2, f); show(g in m/s^2)")), "{plot}");
+        }
+        // With the constant as such, nothing changes.
+        let mut ctx = fresh();
+        assert!(run(&mut ctx, "eval", "T_1 = 2*pi*sqrt(L/g_0)")["written"].is_null());
+        let constant = run(&mut ctx, "figure", "plot(L, T2, f); show(g_0 in m/s^2)");
+        assert!(constant["error"].as_str().is_some_and(|e| e.contains("constant of CGRM")), "{constant}");
+        run(&mut ctx, "eval", "g = 4*pi**2/f_slope");
+        assert!(run(&mut ctx, "eval", "g_exp = 2*f_slope")["written"].is_null(), "two gravities stay two");
+        assert_eq!(run(&mut ctx, "figure", "plot(L, T2, f); show(g in m/s^2, g_0 in m/s^2)")["ok"], true, "a comparison");
+    }
 
     #[test]
     fn test_auto_router_passive_vs_math_vs_visual() {
@@ -448,14 +691,55 @@ mod tests {
     fn the_plots_of_the_prompt_are_drawn() {
         let reg = ModuleRegistry::default_scientific();
         let mixed_up = PLOT_CURVE.1.replace("\"figure\"", "\"canvas\"");
-        for (question, commands) in [PLOT_DATA, PLOT_CURVE, ("the wrong operation", mixed_up.as_str())] {
+        for (question, commands) in [PLOT_DATA, PLOT_LAW, PLOT_CURVE, ("the wrong operation", mixed_up.as_str())] {
             let mut ctx = TurnContext::new();
             for c in serde_json::from_str::<Vec<Value>>(commands).unwrap() {
                 let r = reg.dispatch_command(&mut ctx, &["sci", "canvas"], &c);
                 assert_eq!(r["ok"], true, "{question}: {r}");
             }
             assert!(ctx.latest_figure.is_some());
+            if question == PLOT_LAW.0 {
+                assert!((ctx.scalars["mu"] / 0.002 - 1.0).abs() < 0.02, "{}", ctx.scalars["mu"]);
+            }
         }
+    }
+
+    #[test]
+    fn a_power_in_the_words_of_a_figure_is_not_a_typed_number() {
+        assert_eq!(powers_in_words(r#"title("T^2 in s**2 and x^12"); plot(L, T**2)"#), r#"title("T² in s² and x^12"); plot(L, T**2)"#);
+        assert_eq!(units_in_show("plot(x); show(a, g, m/s²)").as_deref(), Some("plot(x); show(a, g in m/s^2)"));
+        assert_eq!(units_in_show("show(a, b)"), None);
+        assert_eq!(without_shown("plot(x); show(y_max, a); mark(1)", "y_max").as_deref(), Some("plot(x); show(a); mark(1)"));
+        assert_eq!(without_shown("plot(y_max); show(a)", "y_max"), None);
+        let reg = ModuleRegistry::default_scientific();
+        let mut ctx = TurnContext::new();
+        for c in [
+            json!({"op":"assert","s":"L","r":"v","o":[1,2,3],"unit":"m"}),
+            json!({"op":"assert","s":"T","r":"v","o":[2.0,2.8,3.5],"unit":"s"}),
+            json!({"op":"eval","code":"T_sq = T**2; f = fit_line(L, T_sq)"}),
+            json!({"op":"figure","code":"title(\"T^2 vs L\"); plot(L, T_sq, f); label(T_sq, \"T^2\")"}),
+            json!({"op":"eval","code":"g = 4*pi**2/f_slope"}),
+            json!({"op":"figure","code":"plot(L, T_sq, f); residuals(f); show(f_slope, g, \"m/s^2\")"}),
+        ] {
+            let r = reg.dispatch_command(&mut ctx, &["sci", "canvas"], &c);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_plot_is_drawn_without_what_nobody_calculated() {
+        let reg = ModuleRegistry::default_scientific();
+        let mut ctx = TurnContext::new();
+        let mut run = |code: &str| reg.dispatch_command(&mut ctx, &["sci", "canvas"], &json!({"op":"figure","code":code}));
+        let drawn = run("title(\"A curve\"); curve(x*exp(-x), x, 0, 8); show(y_max, x_max)");
+        assert_eq!(drawn["ok"], true, "{drawn}");
+        assert!(drawn["notes"].to_string().contains("leaves out y_max") && drawn["notes"].to_string().contains("leaves out x_max"), "{drawn}");
+        assert_eq!(run("curve(k*x, x, 0, 8); show(y_max)")["ok"], false);
+        for c in [json!({"op":"assert","s":"h","r":"v","o":[1,2,3],"unit":"m"}), json!({"op":"assert","s":"t2","r":"v","o":[0.2,0.41,0.6],"unit":"s^2"}), json!({"op":"eval","code":"f = fit_line(h, t2); g = 2*f_slope"})] {
+            assert_eq!(reg.dispatch_command(&mut ctx, &["sci", "canvas"], &c)["ok"], true);
+        }
+        let upside_down = reg.dispatch_command(&mut ctx, &["sci", "canvas"], &json!({"op":"figure","code":"plot(h, t2, f); show(g in m/s^2)"}));
+        assert!(upside_down["hint"].as_str().unwrap_or("").contains("the formula of that result is wrong"), "{upside_down}");
     }
 
     #[test]
@@ -480,6 +764,8 @@ mod tests {
         let drawn = run(&mut ctx, plot.clone());
         assert_eq!((drawn["ok"].as_bool(), drawn["kind"].as_str()), (Some(true), Some("figure")), "{drawn}");
         assert!(drawn.get("svg").is_none());
+        let missing = run(&mut ctx, json!({"op":"figure","code":"plot(x*c, y)"}));
+        assert!(missing["error"].as_str().unwrap().contains("'c'"), "x is there, and c is what nobody gave: {missing}");
         ctx.start_round();
         for c in [&x, &y, &fit, &plot] {
             assert_eq!(run(&mut ctx, c.clone())["ok"], true);

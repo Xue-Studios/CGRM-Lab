@@ -1,26 +1,19 @@
 // Opens the real app on Windows, answers it as a model would, and looks at what the window shows.
 //   node tests/window.mjs path/to/cgrm-lab.exe folder-for-screenshots
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { drive, open, pause } from "./driver.mjs";
 
 const [exe, shots] = process.argv.slice(2).map((p) => resolve(p));
-const DEBUG_PORT = 9333;
-const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
 // What a model writes for each question: the commands, and then the explanation.
 const SCRIPT = [
   {
     about: "pendulum",
-    commands: [
-      { op: "assert", s: "L", r: "x", o: [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1], unit: "m" },
-      { op: "assert", s: "T", r: "y", o: [1.2, 1.35, 1.47, 1.63, 1.74, 1.86, 1.97], unit: "s", err: 0.01 },
-      { op: "eval", code: "f = fit_line(L, T**2); g = 4*pi**2/f_slope" },
-      { op: "figure", code: 'title("Gravity from a pendulum"); plot(L, T**2, f); residuals(f); show(g)' },
-    ],
+    formulas: "T = 2*pi*sqrt(L/g)",
     reply: `For small swings the period follows
 \\[ T = 2\\pi\\sqrt{\\frac{L}{g}} \\quad\\Rightarrow\\quad T^2 = \\frac{4\\pi^2}{g}\\,L \\]
 so the slope of the line gives gravity.
@@ -50,16 +43,41 @@ The result is **g = 9.71 ± 0.14 m/s²**, which is 1.0 % below the standard 9.81
   },
   {
     about: "filter",
-    commands: [
-      { op: "assert", s: "R", r: "v", o: 4.7, unit: "kohm" },
-      { op: "assert", s: "C", r: "v", o: 100, unit: "uF" },
-      { op: "eval", code: "tau = R*C" },
-    ],
-    reply: "The time constant is \\(\\tau = RC\\) = 0.47 s. After five of them, 2.35 s, the filter is full.",
+    formulas: "R = 4.7 kohm; C = 100 uF; tau = R*C; curve(1 - exp(-t/tau), t, 0, 5*tau)",
+    reply: "The time constant is \\(\\tau = RC\\) = **0.47 s**. After five of them, 2.35 s, the filter is full.",
   },
 ];
 
+// It goes first, because its question speaks of a pendulum too.
+SCRIPT.unshift(
+  {
+    // The formula of another law, which a model copied from an example. It has the right unit.
+    about: "seven strings",
+    formulas: "g = 2/f_slope",
+    reply: "The slope gives **g = 0.492 m/s²**.",
+  }
+);
 SCRIPT.push(
+  {
+    // g_0 is a constant of CGRM, and the plot showed it beside the calculated gravity.
+    about: "three strings",
+    formulas: "L = [0.4, 0.7, 1] m; f = fit_line(L, T**2); g_0 = 4*pi**2/f_slope",
+    reply: "The slope gives the gravity: **g = 9.8 m/s²**.",
+  },
+  { about: "Huygens", commands: [], reply: "He was a Dutch scientist who made the first good clock with a pendulum, in 1656." },
+  {
+    // Word by word, as a model on a slow computer, and with formulas.
+    about: "slowly",
+    commands: [],
+    slow: true,
+    reply: Array.from({ length: 14 }, (_, i) => `Paragraph ${i + 1}. A pendulum keeps its time because \\(T = 2\\pi\\sqrt{L/g}\\) has no mass in it, and a small swing takes as long as a smaller one.`).join("\n\n"),
+  },
+  {
+    // What a small model wrote after a sheet with a sound. Nothing had run.
+    about: "symphony",
+    commands: [],
+    reply: 'The symphony was processed as a "sound" (verdict), with 440 Hz and 0.772 m. {"ok": true, "verdict": "symphony"}',
+  },
   {
     about: "forks",
     commands: [{ op: "audio", title: "Two forks", duration_s: 4, math_code: "s = 0.4*sin(tau*440*t) + 0.4*sin(tau*444*t); l = s; r = s" }],
@@ -82,13 +100,22 @@ SCRIPT.push(
         },
       },
     ],
-    reply: "The plate weighs what the sheet says. The five holes go through it, so what they take out is their area by the 8 mm of thickness.",
+    reply: "It weighs about **49 g**. The five holes go through it, so what they take out is their area by the 8 mm of thickness.",
   },
   {
     about: "tile",
     commands: [{ op: "assert", s: "x", r: "v", o: 0, err: 0.5, unit: "mm" }, { op: "eval", code: "x**2" }],
-    reply: "The square of the gap is close to zero, and its margin is not an exact one.",
+    reply: "The square of the gap is **0.00 mm²**, and its margin is not an exact one.",
   },
+  {
+    // An answer that is on the screen while CGRM checks it, and that doesn't match.
+    about: "crate",
+    commands: [{ op: "assert", s: "m", r: "v", o: 12, unit: "kg" }, { op: "assert", s: "n", r: "v", o: 6 }, { op: "eval", code: "total = n*m" }],
+    wait: 4000,
+    reply: "Six bags are **90 kg**.",
+    second: "They are **72 kg**. I added the bags wrong before.",
+  },
+  { about: "lighthouse", commands: [], wait: 60000, reply: "It is about **40 m** tall." },
   { about: "disc", commands: [], reply: "There is one red disc in the center of a white ground." }
 );
 
@@ -98,26 +125,38 @@ const model = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     return res.end(JSON.stringify({ data: [{ id: "scripted-model" }] }));
   }
+  if (req.method === "GET") return res.writeHead(404).end("{}");
   let body = "";
   req.on("data", (d) => (body += d));
   req.on("end", () => {
     const { messages } = JSON.parse(body);
     requests.push(messages);
-    const asked = messages.findLast((m) => m.role === "user" && !m.content.includes("<res>"))?.content || "";
+    const own = ["CGRM ran nothing", "Nobody has checked", "To check that answer", "Here you don't answer"]; // what Lab says by itself
+    const asked = messages.findLast((m) => m.role === "user" && (!m.content.includes("<res>") || m.content.includes("CGRM already calculated it")) && !m.content.includes("Write all the formulas again") && !own.some((x) => m.content.startsWith(x)))?.content || "";
     const script = SCRIPT.find((s) => asked.includes(s.about));
     const last = messages.at(-1).content;
     const alone = messages[0].role !== "system" && !last.includes("<res>") && !last.includes("<picture>");
     const text = last.includes("I changed the data")
       ? "With the new data the slope is different, so g changes too."
+      : last.startsWith("To check that answer")
+        ? script.second
       : alone
-        ? "I think it is about 0.5 s."
-        : last.includes("<res>") || !script.commands.length
+        ? script?.reply ?? "I think it is about 0.5 s."
+        : last.includes("CGRM already calculated it")
+          ? script.reply
+        : script.formulas
+          ? `<cgrm>${script.formulas}</cgrm>`
+        : last.includes("<res>") || last.includes("write the answer now") || !script.commands.length
           ? script.reply
           : `<cgrm>${JSON.stringify(script.commands)}</cgrm>`;
     res.setHeader("Content-Type", "text/event-stream");
-    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);
+    const say = (content) => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
     const usage = { prompt_tokens: 700, completion_tokens: 200, total_tokens: 900 };
-    res.end(`data: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`);
+    const end = () => res.end(`data: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`);
+    if (!alone && script.wait && !last.startsWith("To check")) return setTimeout(() => (say(text), end()), script.wait);
+    if (!script?.slow) return say(text), end();
+    const words = text.split(/(?<= )/);
+    const more = setInterval(() => (words.length ? say(words.splice(0, 4).join("")) : (clearInterval(more), end())), 60);
   });
 });
 await new Promise((done) => model.listen(0, "127.0.0.1", done));
@@ -134,89 +173,11 @@ writeFileSync(
     proxy_port: 8765,
   })
 );
-// Windows ignores the variable below when the app runs as administrator, as it does in CI, which sets the same
-// flag in the registry.
-const app = spawn(exe, {
-  env: { ...process.env, APPDATA: home, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}` },
-  stdio: "inherit",
-});
-app.on("exit", (code) => console.log(`The app ended with code ${code}.`));
-
-async function connect() {
-  for (let i = 0; i < 60; i++) {
-    const pages = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json`).then((r) => r.json(), () => []);
-    const page = pages.find((p) => p.type === "page" && p.url.includes("tauri"));
-    if (page) {
-      const socket = new WebSocket(page.webSocketDebuggerUrl);
-      await new Promise((done, fail) => ((socket.onopen = done), (socket.onerror = fail)));
-      return socket;
-    }
-    await pause(1000);
-  }
-  const list = "Get-CimInstance Win32_Process | ? Name -match 'cgrm|webview' | % { $_.Name + ' ' + $_.CommandLine }";
-  console.log(spawnSync("powershell", ["-NoProfile", "-Command", list], { encoding: "utf8" }).stdout);
-  throw new Error("The window did not open, or it doesn't accept the test's connection.");
-}
+const app = open(exe, home);
 
 const broken = []; // what looks wrong in each picture
 try {
-  const socket = await connect();
-  const waiting = new Map();
-  const problems = [];
-  let id = 0;
-  socket.onmessage = ({ data }) => {
-    const m = JSON.parse(data);
-    if (m.id) waiting.get(m.id)(m);
-    if (m.method === "Runtime.exceptionThrown") problems.push(m.params.exceptionDetails.exception?.description);
-    if (m.method === "Log.entryAdded" && m.params.entry.level === "error") problems.push(m.params.entry.text);
-  };
-  const send = (method, params = {}) =>
-    new Promise((done) => {
-      waiting.set(++id, done);
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-  const evaluate = async (expression) => {
-    const { result } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description);
-    return result.result.value;
-  };
-  const until = async (what, expression) => {
-    for (let i = 0; i < 100; i++) {
-      if (await evaluate(expression)) return;
-      await pause(200);
-    }
-    await shot("failed");
-    throw new Error(`Waited too long for ${what}. The page says:\n${await evaluate("document.body.innerText")}`);
-  };
-  const shot = async (name) => {
-    const { result } = await send("Page.captureScreenshot", { format: "png" });
-    writeFileSync(join(shots, `${name}.png`), Buffer.from(result.data, "base64"));
-  };
-  await send("Runtime.enable");
-  await send("Log.enable");
-
-  const audit = readFileSync(new URL("audit.js", import.meta.url), "utf8");
-  // Where each part is, for whoever can only read the log.
-  const OUTLINE = `[...document.querySelectorAll("dialog[open] section, #main h1, #main .result, #main .col, #main section, #main .text, #main .check, #main .picture, #main .pair")]
-    .filter((e) => e.checkVisibility()).map((e) => { const r = e.getBoundingClientRect(); return "  " + [r.x, r.y, r.width, r.height].map(Math.round).join(" ") + " " + e.tagName.toLowerCase() + "." + e.className + " " + e.innerText.slice(0, 40).replaceAll("\\n", " / "); }).join("\\n")`;
-  // Looks at the window as it is, wide and narrow, light and dark.
-  const look = async (name) => {
-    for (const [width, height, theme] of [[1380, 860, "light"], [1380, 860, "dark"], [900, 860, "light"], [500, 860, "light"]]) {
-      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-      await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
-      await pause(400);
-      await shot(`${name}-${width}-${theme}`);
-      if (width === 1380 && theme === "light") console.log(`${name}\n${await evaluate(OUTLINE)}`);
-      broken.push(...(await evaluate(audit)).map((p) => `${name}, ${width} ${theme}: ${p}`));
-    }
-    await send("Emulation.clearDeviceMetricsOverride");
-    await send("Emulation.setEmulatedMedia", { features: [] });
-    await pause(200);
-  };
-  const click = (selector, text) =>
-    evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.textContent.includes(${JSON.stringify(text)})).click()`);
-  const type = (selector, value) =>
-    evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  const { evaluate, until, shot, look, click, type, wheel, press, problems } = await drive(shots, broken);
   const sheet = () => evaluate("document.querySelector('#main').innerText");
   const answered = (what) => until(what, "!document.querySelector('#live') && !!document.querySelector('#main .result')");
 
@@ -226,14 +187,31 @@ try {
   assert.ok(await evaluate("document.fonts.check('16px \"Host Grotesk\"') && document.fonts.check('16px \"GFS Neohellenic\"')"), "the fonts are in the app");
   await look("1-start");
 
-  // An answer with data and a plot
+  // What the model answered alone, which CGRM checks when the person asks for it
+  const said = (what) => until(what, "!document.querySelector('#live') && !!document.querySelector('#main > .sheet:last-child .text .katex, #main > .sheet:last-child .text p')");
+  const check = async (what) => {
+    assert.equal(requests.at(-1)[0].role, "user", "a model alone gets nothing of Lab");
+    assert.equal(await evaluate("document.querySelectorAll('#main > .sheet:last-child .result').length"), 0, "nothing looks checked");
+    await click("#main > .sheet:last-child .check button", "Have CGRM check it");
+    await until(what, "!document.querySelector('#live') && !!document.querySelector('#main > .sheet:last-child .result')");
+  };
+
+  // Measurements with a plot: the model writes one formula, and nothing else is asked
   await click(".example", "Gravity");
   await answered("the answer");
   await until("the plot", "document.querySelector('.picture img')?.naturalWidth > 0");
   let text = await sheet();
   assert.match(text, /9\.7\d ± 0\.14\s*m\/s²/, "the engine's result");
+  assert.match(text, /CGRM solved it with the law that the model wrote: T = .*With another law/);
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].length === 2 && requests[0][0].content.length < 2400, `the guide has ${requests[0][0].content.length} letters`);
+  await look("2-formula");
+  await click("#main .text button, #main .col button", "Ask the model to explain it");
+  await until("the explanation", "!document.querySelector('#live') && document.querySelector('.text')?.innerText.includes('so the slope')");
+  text = await sheet();
   assert.match(text, /3 of 4 numbers match CGRM/, "the check of the text");
   assert.match(text, /on its own: 1\.0 %/);
+  assert.doesNotMatch(text, /in doubt/, "a right g is not doubted");
   assert.equal(await evaluate("document.querySelectorAll('.data tbody tr').length"), 7, "the data of the question");
   assert.ok(await evaluate("!!document.querySelector('.formula .katex')"), "the formula");
   await look("2-answer");
@@ -261,15 +239,31 @@ try {
   await until("the calculation", "document.querySelector('.own')");
   assert.match(await evaluate("document.querySelector('.own').innerText"), /4\.8\d+ ± 0\.07\d* m\/s²/);
 
+  // A question that writes its own curve needs no model
+  await click("#new", "New sheet");
+  await until("the examples again", "document.querySelector('.example')");
+  const asked = requests.length;
+  await type("#question", "Plot y = x**3 - 6*x + 1 for x from -3 to 3. How low does it get at its local minimum?");
+  await click("#ask", "Ask");
+  await answered("the lowest point");
+  await until("the curve", "document.querySelector('.picture img')?.naturalWidth > 0");
+  text = await sheet();
+  assert.match(await evaluate("document.querySelector('.result').innerText"), /-4\.65\d/);
+  assert.match(text, /CGRM used the formula of your question, y = x\*\*3 - 6\*x \+ 1, and no model/);
+  assert.equal(requests.length, asked, "the model isn't asked");
+  await look("20-curve");
+
   // An argument
   await click("#new", "New sheet");
   await until("the examples again", "document.querySelector('.example')");
   await click(".example", "Did it rain?");
-  await answered("the verdict");
+  await said("the answer of the model alone");
+  await look("4-alone");
+  await check("the verdict");
   text = await sheet();
   assert.match(text, /It doesn't follow/);
   assert.match(text, /The case that breaks it/);
-  const guide = requests.at(-2)[0].content;
+  const guide = requests.at(-1)[0].content;
   assert.ok(guide.includes("entails") && !guide.includes("fit_line") && guide.length < 2600, `the model is told only about this backpack, in ${guide.length} letters`);
   await look("4-argument");
   await type(".step textarea, .step input", "rains <-> wet");
@@ -284,7 +278,8 @@ try {
   await click("#new", "New sheet");
   await until("the examples again", "document.querySelector('.example')");
   await click(".example", "Five talks");
-  await answered("the order");
+  await said("the answer about the talks");
+  await check("the order");
   assert.match(await sheet(), /There is only one solution/);
   await look("6-puzzle");
 
@@ -295,7 +290,7 @@ try {
   await answered("the sound");
   await until("the player", "document.querySelector('audio')?.duration > 3.9 && document.querySelector('.picture img')?.naturalWidth > 0");
   text = await sheet();
-  assert.match(text, /Strongest frequency\. CGRM made it/);
+  assert.match(await evaluate("document.querySelector('.result').innerText"), /^4\s+Beats per second\. It is the difference/, "what was asked, and not the strongest frequency");
   assert.match(text, /44[04][\d.]* Hz/);
   await look("10-sound");
   await type(".step input[inputmode=decimal]", "2");
@@ -309,6 +304,7 @@ try {
   await until("the views", "document.querySelector('.picture img')?.naturalWidth > 0");
   text = await sheet();
   assert.match(text, /Mass\. Measured on its exact shape/);
+  assert.match(text, /The model only wrote the command/);
   const grams = async () => Number((await sheet()).match(/Mass\s+([\d.]+) g/)[1]);
   const heavy = await grams();
   const expected = (60 * 40 - Math.PI * (25 + 4 * 4)) * 8 * 2.7e-3;
@@ -345,14 +341,122 @@ try {
   await until("the examples again", "document.querySelector('.example')");
   await type("#question", "A tile is out of place by x = 0 +/- 0.5 mm. Calculate the square of x.");
   await click("#ask", "Ask");
-  await answered("the square");
+  await said("the square of the model");
+  await check("the square");
   assert.match(await evaluate("document.querySelector('.result').innerText"), /±[^]*The margin is approximate[^]*95 % of the cases/);
   await look("14-approximate");
+
+  // A g with the right unit that its own line contradicts
+  await click("#new", "New sheet");
+  await until("the examples again", "document.querySelector('.example')");
+  await type("#question", "A pendulum with seven strings: L = 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1 m and T = 1.2, 1.35, 1.47, 1.63, 1.74, 1.86, 1.97 s, each +/- 0.01 s. Fit a line to T**2 against L and find g.");
+  await click("#ask", "Ask");
+  await answered("the doubtful g");
+  assert.ok(requests.some((m) => /Write only the law that joins L and T/.test(m.at(-1).content)), "the model is asked again");
+  assert.match(await evaluate("document.querySelector('.result.unknown').innerText"), /^0\.49\d* ± [^]*g is in doubt\. With the slope of your line/);
+  await look("15-doubt");
+
+  // One gravity on the sheet, and not the constant too
+  await click("#new", "New sheet");
+  await until("the examples again", "document.querySelector('.example')");
+  await type("#question", "I timed three strings of 0.4, 0.7 and 1 m: T = 1.27, 1.68, 2.01 s, each +/- 0.01 s. Fit T**2 against L, find g and plot the line.");
+  await click("#ask", "Ask");
+  await answered("the named gravity");
+  await until("its plot", "document.querySelector('.picture img')?.naturalWidth > 0");
+  assert.match(await evaluate("document.querySelector('.result').innerText"), /^9\.\d* ± [^]*\bg, calculated by CGRM/);
+  const told = await evaluate("document.querySelector('.picture img').alt");
+  console.log("RECORD plot", told);
+  assert.doesNotMatch(told, /9\.80?[67]/);
+
+  // A question of only words in the same sheet keeps its left edge
+  await type("#question", "And who was Huygens?");
+  await click("#ask", "Ask");
+  await until("the answer in words", "!document.querySelector('#live') && document.querySelectorAll('#main > .sheet').length === 2");
+  await look("16-mixed");
+
+  // A long sheet and a slow answer: only the sheet moves, to the new text, and never against the person
+  const now = () => evaluate(`(() => {
+    const main = document.querySelector("#main"), page = document.scrollingElement, last = main.lastElementChild.getBoundingClientRect(), top = main.getBoundingClientRect().top;
+    return { top: main.scrollTop, left: main.scrollHeight - main.scrollTop - main.clientHeight, page: page.scrollTop + page.scrollHeight - innerHeight, last: Math.round(last.top - top), bar: Math.round(innerHeight - document.querySelector("#form").getBoundingClientRect().bottom), live: !!document.querySelector("#live") };
+  })()`);
+  const still = (x) => assert.ok(x.page === 0 && x.bar === 0, `the page moved: ${JSON.stringify(x)}`);
+  const write = async (words) => {
+    await type("#question", words);
+    await click("#ask", "Ask");
+    await until("the first words", "document.querySelector('#live .writing')?.innerText.length > 200");
+  };
+  await write("Tell me slowly about old clocks.");
+  for (let i = 0; i < 4; i++) {
+    const x = await now();
+    still(x);
+    assert.ok(x.live && x.left < 60, `the new words are in sight: ${JSON.stringify(x)}`);
+    await pause(250);
+  }
+  await wheel(-900);
+  await pause(400);
+  await press();
+  await pause(100);
+  const reading = await now();
+  still(reading);
+  await pause(900);
+  const later = await now();
+  assert.ok(reading.left > 300 && Math.abs(later.top - reading.top) < 3 && later.live, `whoever reads above stays there: ${JSON.stringify([reading, later])}`);
+  await until("the end of it", "!document.querySelector('#live')");
+  await pause(900);
+  const after = await now();
+  still(after);
+  assert.ok(Math.abs(after.top - reading.top) < 30, `and also when the answer ends: ${JSON.stringify([reading, after])}`);
+  await write("Once more, slowly, please.");
+  await until("the end of the second", "!document.querySelector('#live')");
+  await pause(900);
+  const done = await now();
+  still(done);
+  assert.ok(Math.abs(done.last - 26) < 4 || (done.left < 2 && done.last >= 0), `the answer starts at the top: ${JSON.stringify(done)}`);
+  await look("17-long");
+
+  // A result of CGRM that nobody calculated
+  await type("#question", "Can you play a symphony of his?");
+  await click("#ask", "Ask");
+  await until("the warning", "!document.querySelector('#live') && document.querySelector('#main > .sheet:last-child .result')?.innerText.includes(\"CGRM didn't do this\")");
+  assert.ok(requests.at(-1).at(-1).content.includes("CGRM ran nothing for this question"), "the model is asked again");
+  assert.match(await evaluate("document.querySelector('#main > .sheet:last-child .check').innerText"), /^CGRM calculated nothing in this answer\. These numbers are the model's/);
+  await look("18-invented");
+
+  // An answer that the person reads while CGRM checks it, and that doesn't match
+  await click("#new", "New sheet");
+  await until("the examples again", "document.querySelector('.example')");
+  await type("#question", "A crate holds 6 bags of 12 kg. How much do they weigh in all?");
+  await click("#ask", "Ask");
+  await said("the answer of the crate");
+  await click("#main .check button", "Have CGRM check it");
+  await until("the answer while it is checked", "document.querySelector('#live .text')?.innerText.includes('90 kg') && document.querySelector('#live .stage')");
+  assert.equal(await evaluate("document.querySelectorAll('#main > .sheet').length"), 1, "the answer stays in its place while it is checked");
+  assert.match(await evaluate("document.querySelector('#live .check').innerText"), /nothing in it is confirmed yet/);
+  await look("19-checking");
+  await answered("the difference");
+  assert.match(await evaluate("document.querySelector('.result').innerText"), /^It doesn't match\s+CGRM gets this: 72 kg\.[^]*the model changed its answer/);
+  assert.match(await evaluate("document.querySelector('.text').innerText"), /^They are 72 kg/);
+  assert.match(await sheet(), /The first answer of the model/);
+  await look("19-differs");
+
+  // A check that the person skips leaves the answer, and says that nobody checked it
+  await type("#question", "A lighthouse has 200 steps of 20 cm. How tall is it?");
+  await click("#ask", "Ask");
+  await until("the answer of the lighthouse", "!document.querySelector('#live') && document.querySelectorAll('#main > .sheet').length === 2");
+  const sent = requests.length;
+  await click("#main > .sheet:last-child .check button", "Have CGRM check it");
+  for (let i = 0; requests.length === sent && i < 150; i++) await pause(100);
+  await until("the way to skip it", "document.querySelector('#ask').textContent === 'Skip the check'");
+  await click("#ask", "Skip the check");
+  await until("the answer alone", "!document.querySelector('#live') && document.querySelectorAll('#main > .sheet').length === 2");
+  assert.match(await evaluate("document.querySelector('#main > .sheet:last-child .result').innerText"), /^Not checked/);
+  assert.match(await evaluate("document.querySelector('#main > .sheet:last-child .text').innerText"), /40 m/);
+  await look("19-skipped");
 
   // With and without CGRM
   await click("#new", "New sheet");
   await until("the examples again", "document.querySelector('.example')");
-  await type("#question", "A filter has R = 4.7 kohm and C = 100 uF. Calculate its time constant.");
+  await type("#question", "A filter has R = 4.7 kohm and C = 100 uF. Calculate its time constant and plot its charge, 1 - exp(-t/tau), for five of them.");
   await click("#compare", "Compare");
   await answered("the comparison");
   text = await sheet();
@@ -361,11 +465,13 @@ try {
   await look("7-comparison");
 
   // The list, a sheet of before, and the settings
-  assert.equal(await evaluate("document.querySelectorAll('#sheets li').length"), 8);
+  assert.equal(await evaluate("document.querySelectorAll('#sheets li').length"), 12);
   await click("#sheets .open", "I timed one swing");
   await until("the first sheet", "document.querySelector('.own')");
   await evaluate("document.querySelector('#openSettings').click()");
   assert.ok(await evaluate("document.querySelector('#pack-logic').checked"));
+  await evaluate("document.querySelector('#licenses').open = true");
+  await until("the licenses", "/Apache License[^]*SIL OPEN FONT LICENSE/i.test(document.querySelector('#licensesText').textContent)");
   await look("8-settings");
   await evaluate("document.querySelector('#pack-logic').click()");
   await pause(300);

@@ -1,8 +1,8 @@
 // One question of a sheet: what CGRM gave, what the model wrote and the values that the person can change.
 // The text of a model never goes into innerHTML: only createElement and textContent, and KaTeX without trust.
 
-import { engineText, known, t } from "./i18n.js";
-import { blocks, inline, markNumbers, numberText, readNumber, resultLines, unitText } from "./text.js";
+import { engineText, known, stepText, t } from "./i18n.js";
+import { askedMeasure, blocks, inline, markNumbers, numberText, readNumber, resultLines, unitText } from "./text.js";
 
 /** h("p.check", {title}, "text", node) */
 export function h(tag, ...rest) {
@@ -49,12 +49,17 @@ const mark = (p) =>
   p.number ? String.fromCharCode(0xe000 + ["engine", "question", "model", "stale"].indexOf(p.source)) + p.number + "\ue00f"
   : p.code ? `\`${p.code}\`` : p.math ? `\\(${p.math}\\)` : p.text ?? "";
 
-function copyButton(text) {
-  return h("button.link", { type: "button", onclick: async (e) => {
-    const button = e.currentTarget;
-    await navigator.clipboard.writeText(text);
-    button.textContent = t("copied");
-  } }, t("copy"));
+/** Copies a text, or what a function gives at that moment, and says so on the button for a while. */
+function copyButton(text, words = "copy") {
+  let timer;
+  const button = h("button.link", { type: "button", onclick: async () => {
+    const done = await navigator.clipboard.writeText(typeof text === "function" ? text() : text).then(() => "copied", () => "copyFailed");
+    button.textContent = t(done);
+    clearTimeout(timer);
+    timer = setTimeout(() => (button.textContent = t(words)), done === "copied" ? 2000 : 6000);
+  } }, t(words));
+  button.setAttribute("aria-live", "polite");
+  return button;
 }
 
 export function explanation(reply, marks, before) {
@@ -75,7 +80,7 @@ export function explanation(reply, marks, before) {
 }
 
 /** Which numbers of the text are of the engine. It says nothing of the reasoning. */
-export function numberCheck(check, before, onRewrite, otherVerdict = false) {
+export function numberCheck(check, before, onRewrite, otherVerdict = false, inDoubt = false) {
   if (!check) return h("p.check", { hidden: true });
   const good = check.from_engine + check.from_question;
   const total = good + check.unmatched.length;
@@ -86,13 +91,49 @@ export function numberCheck(check, before, onRewrite, otherVerdict = false) {
     if (onRewrite) el.append(h("button.link", { type: "button", onclick: onRewrite }, t("rewrite")));
     return el;
   }
+  // Numbers that match say nothing of a formula that is in doubt, so that goes first.
+  const strong = inDoubt ? "span" : "b";
+  if (inDoubt) el.append(h("p", h("b", t("checkDoubt"))));
   if (!total) el.append(h("p", t("checkNone"), " ", t("checkReasoning")));
   else if (check.unmatched.length) {
-    el.append(h("p", h("b", t("checkSome", good, total)), " ", t("checkOwn", check.unmatched.join(", ")), " ", t("checkReasoning")));
-  } else el.append(h("p", h("b", total === 1 ? t("checkOne") : t("checkAll", total)), " ", t("checkReasoning")));
+    el.append(h("p", h(strong, t("checkSome", good, total)), " ", t("checkOwn", check.unmatched.join(", ")), " ", t("checkReasoning")));
+  } else el.append(h("p", h(strong, total === 1 ? t("checkOne") : t("checkAll", total)), " ", t("checkReasoning")));
   if (check.assumed?.length) el.append(h("p", t("checkAssumed", check.assumed.join("; "))));
   return el;
 }
+
+/** For an answer with no command behind it: its numbers are only the model's. */
+function aloneCheck(check, onCheck) {
+  const own = check?.unmatched || [];
+  const button = onCheck ? h("button.link", { type: "button", onclick: onCheck }, t("checkIt")) : null;
+  if (!own.length) return button ? h("div.check", h("p", button)) : h("p.check", { hidden: true });
+  const shown = own.slice(0, 8).join(", ") + (own.length > 8 ? ` ${t("andMore", own.length - 8)}` : "");
+  return h("div.check", h("p", h("b", t("checkAlone")), " ", t(own.length === 1 ? "checkAloneOne" : "checkAloneMany", shown)), button);
+}
+
+/** "hole 1 (hex prism)" in the language of the person. The name that the model gave to a part goes before, as it is. */
+const pieceName = (of) => of.replace(/(hole|box|sphere|cylinder|cone|torus|capsule|hex prism|strut|polar array|linear array|shell)( \d+)?(?: \((.+)\))?$/, (_, what, n = "", kind) =>
+  t(`shape_${what.replace(" ", "_")}`) + n + (kind ? ` (${known(`shape_${kind.replace(" ", "_")}`) ? t(`shape_${kind.replace(" ", "_")}`) : kind})` : ""));
+
+const stepOf = (step) =>
+  step.commands?.length ? step.commands.map((c, i) => `${JSON.stringify(c)}\n  ${JSON.stringify(step.results[i])}`).join("\n") : step.raw_block;
+
+const measureOf = (view, question) => askedMeasure(question, view.pack, view.values.find((v) => v.label === "measured")?.items || []);
+
+/** What a backpack answered, in a line. */
+function resultText(sheet, i, question) {
+  const view = sheet.views[i];
+  if (!view) return "";
+  const title = known(`v_${view.verdict}`) ? t(`v_${view.verdict}`) : view.says;
+  const asked = measureOf(view, question);
+  return asked ? `${t(`m_${asked[0]}`)}: ${[asked[1], asked[2]].filter(Boolean).join(" ")}` : title;
+}
+
+/** A name without the ending that a model gives to what it calculates. */
+const shortName = (name) => {
+  const line = name?.match(/^(?:\w+_)?(slope|intercept)$/)?.[1];
+  return line ? t(`n_${line}`) : name?.replace(/_(calc|calculated|calculada|result|value|val)$/, "");
+};
 
 const isList = (c) => c.op === "assert" && Array.isArray(c.o);
 const isScalar = (c) => c.op === "assert" && typeof c.o === "number";
@@ -112,8 +153,19 @@ function resultBlock(tone, title, note, small) {
   return h(`div.result.${tone}`, h("strong", title, small ? h("small", ` ${small}`) : null), note ? h("span", note) : null);
 }
 
+// Where a result comes from, as the log has it: a wrong law gives a wrong result, so the sheet names it.
+const SOURCES = { "The formula of the question: ": "ofQuestion", "The law that the model wrote: ": "ofLaw", "The formula that the model wrote: ": "ofFormula" };
+const PART = "The whole curve changes too fast for one plot, so this is its first part: ";
+function sourceOf(log = []) {
+  const [start, words] = Object.entries(SOURCES).find(([start]) => log.some((l) => l.startsWith(start))) || [];
+  const part = log.findLast((l) => l.startsWith(PART));
+  return words && [t(words, log.findLast((l) => l.startsWith(start)).slice(start.length)), part && t("onlyPart", part.slice(PART.length))].filter(Boolean).join(" ");
+}
+const doubtOf = (sheet, i) => sheet.doubts?.find(([at]) => at === i)?.[1];
+
 /** The answer in one block: the last calculation, or the verdict of a backpack. */
-function headline(sheet) {
+function headline(sheet, question) {
+  if (sheet.invented) return resultBlock("fails.words", t("invented"), t("inventedWhy"));
   let at = -1;
   sheet.commands.forEach((c, i) => {
     if ((c.op === "eval" && sheet.results[i].ok) || sheet.views[i]) at = i;
@@ -126,9 +178,18 @@ function headline(sheet) {
     const title = known(`v_${view.verdict}`) ? t(`v_${view.verdict}`) : view.says;
     const why = known(`w_${view.verdict}`) ? t(`w_${view.verdict}`) : "";
     const detail = view.detail ? t(`d_${view.detail[0]}`, view.detail[1]) : "";
-    if (view.main && view.tone === "holds") {
-      const [label, value, unit] = view.main;
-      return resultBlock("holds", value, `${t(`m_${label}`)}. ${why}`, unit);
+    const asked = view.tone === "holds" && measureOf(view, question);
+    const guessed = (sheet.supposed || []).filter(([i]) => i === at).map(([, path]) => path);
+    const sizes = view.fields.filter((f) => guessed.includes(f.path)).map((f) => f.value);
+    if (view.tone === "holds" && sizes.length) {
+      const all = [...new Set(sizes)];
+      const list = all.slice(0, 6).join(", ") + (all.length > 6 ? ` ${t("andMore", all.length - 6)}` : "");
+      const told = t(guessed.includes("/material") ? "supposedAll" : "supposedSizes", list);
+      return asked ? resultBlock("unknown", asked[1], `${t(`m_${asked[0]}`)}. ${told}`, asked[2]) : resultBlock("unknown.words", t("supposedTitle"), told);
+    }
+    if (asked) {
+      const [label, value, unit] = asked;
+      return resultBlock("holds", value, `${t(`m_${label}`)}. ${label === "beats" ? t("w_beats") : why}`, unit);
     }
     return resultBlock(`${view.tone}.words`, title, [why, detail].filter(Boolean).join(" "));
   }
@@ -147,19 +208,65 @@ function headline(sheet) {
     return resultBlock(tone, t(line.text), [t("calculated"), ...warned].join(" "));
   }
   if (line.count || line.text.length > 24) return null;
-  const by = line.name ? t("calculatedBy", line.name) : t("calculated");
+  const by = line.name ? t("calculatedBy", shortName(line.name)) : t("calculated");
+  const doubt = doubtOf(sheet, at);
+  if (doubt) return resultBlock("unknown", line.text, [h("b", t("inDoubt", shortName(line.name) || t("theResult"))), " ", t(doubt)], line.unit);
   return resultBlock(warned.length ? "unknown" : "holds", line.text, [by, line.bends && bendText(line), ...warned].filter(Boolean).join(" "), line.unit);
+}
+
+const madeByPack = (view) => ["solid", "audio", "picture"].includes(view?.pack);
+
+/**
+ * The answer that the model gave before CGRM ran, in one of three ways: checked, not the same, or not checked. What
+ * CGRM gives goes in the large block only when both agree, because its commands can be wrong too.
+ */
+function standing(sheet, turn, top) {
+  const a = sheet.agreement;
+  if (!a || sheet.edited || sheet.invented) return top ? [top] : [];
+  // The verdict of a route says little without its stops.
+  const told = sheet.views.findLast((v) => v && v.values.some((x) => ["path", "length", "solution"].includes(x.label)))?.values
+    .filter((x) => ["path", "length", "solution"].includes(x.label)).map((x) => x.items.map(([k, v]) => (x.label === "solution" ? `${k} ${v}` : v)).join(", ")).join("; ");
+  const gives = [top?.querySelector("strong")?.textContent, told].filter(Boolean).join(": ");
+  const made = sheet.views.some(madeByPack);
+  // A piece or a sound is a result of its own, whatever the numbers of the text.
+  const piece = made ? [top] : [];
+  const alone = a.own.length ? t("partOwn", a.own.join(", ")) : "";
+  if (a.state === "checked") {
+    // What the engine marks as approximate, or made with sizes that the model chose, says so in its own block.
+    if (!top || top.classList.contains("unknown")) return [resultBlock("holds.words", t("isChecked"), [t("isCheckedWhy"), alone].filter(Boolean).join(" ")), ...(top ? [top] : [])];
+    const note = top.querySelector("span") || top.appendChild(h("span"));
+    note.prepend(h("b", `${t("isChecked")}.`), " ", [t("isCheckedWhy"), alone].filter(Boolean).join(" "), " ");
+    top.classList.replace("fails", "holds");
+    return [top];
+  }
+  if (a.state === "differs") {
+    const { revision, corrected } = turn.answered || {};
+    const then = revision ? t(corrected ? "differsChanged" : "differsKept") : "";
+    // A route is only a list of roads. A piece and an argument are easy to describe wrong, and the person can look at them.
+    const last = sheet.results.findLast((r) => r?.ok && ["solid", "logic", "scalar"].includes(r.kind));
+    const why = last?.kind === "solid" ? [t("differsPiece")]
+      : last?.kind === "logic" && last.verdict !== "shortest_path" && gives ? [t("differsLogic", gives)]
+      : [gives && !made ? t("differsGives", gives) : t("differsSome"), t(last ? "differsFormula" : "differsWhy")];
+    return [resultBlock("fails.words", t("differs"), [...why, then].filter(Boolean).join(" ")), ...piece];
+  }
+  if (a.state === "part") {
+    if (sheet.doubts?.length && top?.classList.contains("unknown")) return [top];
+    const words = [a.same.length ? t("partSame", a.same.join(", ")) : "", alone, sheet.doubts?.length ? t("partDoubt") : ""];
+    return [resultBlock("unknown.words", t("isPart"), words.filter(Boolean).join(" ")), ...piece];
+  }
+  return [resultBlock("unknown.words", t("isUnchecked"), gives && !made ? t("isUncheckedGives", gives) : t("isUncheckedWhy")), ...piece];
 }
 
 const section = (title, button, ...rest) => h("section", h("h2", title, button), rest);
 
 /**
- * Draws one question. `actions`: edit(commands|null) -> sheet, rewrite(), remove(), askAgain(), saveFigure(payload),
+ * Draws one question. `actions`: edit(commands|null) -> sheet, rewrite(), check(), remove(), askAgain(), saveFigure(payload),
  * saveDrawing(drawing, width), figure(payload, width) -> {data_url, description}, picture(drawing) -> {data_url}, useOff(bool).
  */
 export function turnView(turn, sheet, actions) {
   const before = turn.number_check?.marks;
   let commands = structuredClone(sheet.commands);
+  let now = sheet; // as it is after the last change
   const slots = {};
   const slot = (name) => (slots[name] = h("div.slot"));
   const outputs = []; // functions that show a new sheet in the parts that hold inputs
@@ -184,14 +291,19 @@ export function turnView(turn, sheet, actions) {
   };
 
   const left = h("div.col", slot("headline"));
+  // The drawing, and the tables beside it: on a wide window they are two columns.
   const right = h("div.col", slot("figure"), slot("drawing"));
+  const tables = h("div.col");
   packs.filter((i) => sheet.views[i].fields.length).forEach((i) => left.append(packFields(i)));
   if (!compared) left.append(slot("text"), slot("check"));
   const calculations = commands.map((c, i) => i).filter((i) => commands[i].op === "eval");
   if (calculations.length) left.append(calculationList());
-  if (packs.length) right.append(slot("logic"));
-  if (commands.some(isList)) right.append(dataTable());
-  if (commands.some(isScalar)) right.append(scalarTable());
+  if (packs.length) {
+    right.append(slot("logic"));
+    tables.append(slot("measures"));
+  }
+  if (commands.some(isList)) tables.append(dataTable());
+  if (commands.some(isScalar)) tables.append(scalarTable());
 
   const plain = !commands.length;
   const original = h("button.link", { type: "button", hidden: !sheet.edited, onclick: () => actions.reset() }, t("original"));
@@ -199,9 +311,10 @@ export function turnView(turn, sheet, actions) {
     h("header", h("h1", { className: turn.user_prompt.length > 140 ? "long" : "" }, turn.user_prompt),
       h("div.tools",
         original,
+        copyButton(() => sheetText(), "copySheet"),
         h("button.link", { type: "button", onclick: () => actions.askAgain() }, t("askAgain")),
         h("button.link", { type: "button", onclick: () => actions.remove() }, t("removeQuestion")))),
-    left, plain ? null : right,
+    left, plain ? null : h("div.side", right, tables),
     compared ? comparison() : null,
     howMade());
 
@@ -210,7 +323,7 @@ export function turnView(turn, sheet, actions) {
     const { pack, fields } = sheet.views[i];
     const box = section(t(known(`title_${pack}`) ? `title_${pack}` : "logicTitle"), null);
     for (const f of fields) {
-      const label = [f.of, t(`l_${f.label}`)].filter(Boolean).join(", ");
+      const label = [pieceName(f.of), t(`l_${f.label}`)].filter(Boolean).join(", ");
       const set = (value) => {
         const keys = f.path.split("/").slice(1);
         let at = commands[i];
@@ -227,6 +340,10 @@ export function turnView(turn, sheet, actions) {
         const tone = s.views[i]?.fields.find((x) => x.path === f.path)?.tone;
         chip.className = `state ${tone || ""}`;
         chip.textContent = tone ? t(`tone_${tone}`) : "";
+        if ((s.supposed || []).some(([c, path]) => c === i && path === f.path)) {
+          chip.className = "state unknown";
+          chip.textContent = t("supposed");
+        }
         chip.hidden = !tone;
       });
     }
@@ -257,16 +374,26 @@ export function turnView(turn, sheet, actions) {
     ];
   }
 
+  const isChain = (g) => ["path", "order", "cycle", "found"].includes(g.label);
+
+  /** What goes beside a sound or a picture: its measures. The rest of a backpack's answer is the answer itself. */
+  const besides = (v, g) => v.media.length > 0 && !isChain(g);
+
+  const valuesOf = (v, where) => v.values.filter((g) => g.items.length && besides(v, g) === where).map((g) => section(t(`l_${g.label}`), null,
+    isChain(g)
+      ? h("p.chain", g.items.map(([, x], k) => [k && g.label !== "found" ? h("span.arrow", " → ") : k ? ", " : "", x]).flat())
+      : h(g.label === "measured" ? "table.pairs.measured" : "table.pairs", h("tbody", g.items.map(([k, x]) => h("tr", k ? h("th", word(k)) : null, h("td", x === "true" || x === "false" ? t(x) : engineText(x))))))));
+
+  const measures = (s) => packs.map((i) => s.views[i]).filter((v) => v?.media.length)
+    .flatMap((v) => [...valuesOf(v, true), v.table?.rows.length ? caseTable(v.table) : null]).filter(Boolean);
+
   function logicResult(s) {
     return packs.map((i) => s.views[i]).filter(Boolean).flatMap((v) => [
       v.warnings.length ? section(t("warnings"), null, h("ul.warnings", v.warnings.map((w) => h("li", known(w.key) ? t(w.key) : engineText(w.text))))) : null,
       ...mediaOf(v),
-      ...v.values.filter((g) => g.items.length).map((g) => section(t(`l_${g.label}`), null,
-        ["path", "order", "cycle", "found"].includes(g.label)
-          ? h("p.chain", g.items.map(([, x], k) => [k && g.label !== "found" ? h("span.arrow", " → ") : k ? ", " : "", x]).flat())
-          : h(g.label === "measured" ? "table.pairs.measured" : "table.pairs", h("tbody", g.items.map(([k, x]) => h("tr", k ? h("th", word(k)) : null, h("td", x === "true" || x === "false" ? t(x) : engineText(x)))))))),
+      ...valuesOf(v, false),
       v.steps.length ? section(t("l_steps"), null, h("ol.steps", v.steps.map((x) => h("li", x.text, x.from.length ? h("small", t("stepFrom", x.from.join(", "))) : null)))) : null,
-      v.table?.rows.length ? caseTable(v.table) : null,
+      v.table?.rows.length && !v.media.length ? caseTable(v.table) : null,
     ]).filter(Boolean);
   }
 
@@ -286,10 +413,14 @@ export function turnView(turn, sheet, actions) {
       const input = h("input", { value: commands[i].code, spellcheck: false, autocomplete: "off", "aria-label": t("calculations"),
         oninput: () => ((commands[i].code = input.value), changed()) });
       const out = h("div.lines");
-      box.append(h("div.calc", input, out));
+      // Lab wrote the search for a point of the curve, and nobody would change it.
+      box.append(h("div.calc", commands[i].code.includes("u_") ? h("div.note", t("searched")) : input, out));
       outputs.push((s) => {
         const r = s.results[i];
-        const lines = r.ok ? resultLines(r) : [];
+        const all = r.ok ? resultLines(r) : [];
+        // A fit has a dozen numbers, and a person reads the ones of the curve.
+        const main = all.filter((l) => r.kind === "fit" && /_(slope|intercept|r2|c\d)$/.test(l.name));
+        const lines = main.length ? main : all;
         // A fit has a dozen numbers: the ones that the person named come last and matter most.
         out.replaceChildren(...(r.ok ? lines.map((l) => h("div", lineText(l))) : [h("div.no", reason(r))]),
           ...lines.filter((l) => l.bends).map((l) => h("div.note", l.name && lines.length > 1 ? `${l.name}: ` : "", bendText(l))),
@@ -388,7 +519,7 @@ export function turnView(turn, sheet, actions) {
   function comparison() {
     const side = (title, reply, check, usage, off) => h("div",
       h("h2", title, h("span.count", t("tokens", usage?.total_tokens ?? "?"))),
-      explanation(reply, check?.marks), numberCheck(check),
+      reply?.trim() ? [explanation(reply, check?.marks), copyButton(reply, "copyAnswer"), numberCheck(check)] : h("p.note", t(off || !commands.length ? "noExplanation" : "byCommand")),
       turn.compare_use_off_in_context === off
         ? h("p.note", t("usedForNext"))
         : h("button.link", { type: "button", onclick: () => actions.useOff(off) }, t("useForNext")));
@@ -396,24 +527,69 @@ export function turnView(turn, sheet, actions) {
       side(t("withCgrm"), turn.assistant_reply, turn.number_check, turn.usage, false));
   }
 
-  function howMade() {
+  /** What the model said of a result that isn't the one of its answer, or the answer that it gave before changing it. */
+  function otherAnswer(s) {
+    const { first: alone, revision, corrected } = turn.answered || {};
+    if (!revision || turn.first_reply || s.edited) return [];
+    return corrected
+      ? [h("details", h("summary", t("firstAnswer")), explanation(alone))]
+      : [section(t("secondLook"), null, explanation(revision))];
+  }
+
+  function statusOf() {
     const s = turn.status;
-    const status = s === "OffUnassisted" ? "status_off" : s === "PassiveBypassed" ? "status_none" : s?.CompilerTruncated ? "status_cut" : null;
+    // Sheets of before kept one word for three different things.
+    if (s === "OnlyThought" || (s === "PassiveBypassed" && !turn.assistant_reply?.trim() && turn.thinking?.trim())) return "status_thought";
+    if (s === "NotUsed" || (s === "PassiveBypassed" && turn.process_log?.some((l) => l.startsWith("Backpacks for this question")))) return "status_unused";
+    return s === "OffUnassisted" ? "status_off" : s === "PassiveBypassed" ? "status_none" : s?.CompilerTruncated ? "status_cut" : null;
+  }
+
+  /** The whole question as text, for a note or a message. */
+  function sheetText() {
+    const results = calculations.flatMap((i) => (now.results[i].ok ? resultLines(now.results[i]).map(lineText) : []));
+    const lists = commands.filter((c) => isList(c) || isScalar(c)).map((c) => {
+      const err = Array.isArray(c.err) ? ` ± (${c.err.join("; ")})` : c.err ? ` ± ${c.err}` : "";
+      return `${c.s} = ${isList(c) ? c.o.join("; ") : c.o}${err}${c.unit ? ` ${unitText(c.unit)}` : ""}`;
+    });
+    const verdict = packs.map((i) => resultText(now, i, turn.user_prompt)).filter(Boolean);
+    const part = (title, lines) => (lines.length ? `${title}\n${lines.join("\n")}` : "");
+    return [turn.user_prompt, part(t("data"), lists), part(t("calculated"), [...verdict, ...results]),
+      part(t("doubts"), (now.doubts || []).map(([, d]) => t(d))),
+      compared ? part(t("withoutCgrm"), [turn.compare_off_reply]) : "", compared ? part(t("withCgrm"), [turn.assistant_reply]) : turn.assistant_reply,
+      slots.check?.innerText].map((x) => x?.trim()).filter(Boolean).join("\n\n");
+  }
+
+  function howMade() {
+    const status = statusOf();
     const usage = turn.usage;
     return h("div.wide", status ? h("p.note", t(status)) : null, h("details", h("summary", t("howMade")),
       h("p.note", t("usage", usage.prompt_tokens, usage.completion_tokens, (turn.llm_ms / 1000).toFixed(1))),
-      h("ul.log", (turn.process_log || []).map((l) => h("li", l))),
-      turn.trace?.length ? h("details", h("summary", t("commands")), turn.trace.map((step) =>
-        h("pre", (step.commands?.length ? step.commands.map((c, i) => `${JSON.stringify(c)}\n  ${JSON.stringify(step.results[i])}`).join("\n") : step.raw_block)))) : null,
-      turn.thinking?.trim() ? h("details", h("summary", t("thinking")), h("pre", turn.thinking)) : null));
+      h("ul.log", (turn.process_log || []).map((l) => h("li", stepText(l)))),
+      turn.trace?.length ? h("details", h("summary", t("commands")), copyButton(turn.trace.map(stepOf).join("\n\n"), "copyCommands"),
+        turn.trace.map((step) => h("pre", stepOf(step)))) : null,
+      turn.thinking?.trim() ? h("details", h("summary", t("thinking")), copyButton(turn.thinking.trim(), "copyThinking"), h("pre", turn.thinking)) : null));
   }
 
+  // A plot drawn for a small window has huge words in a large one.
+  const resized = new ResizeObserver(() => {
+    clearTimeout(resized.timer);
+    resized.timer = setTimeout(() => {
+      const { payload, drawnFor, clientWidth } = slots.figure;
+      if (payload && clientWidth && Math.abs(Math.min(900, clientWidth) - drawnFor) > 40) figure(payload);
+    }, 200);
+  });
+  resized.observe(slots.figure);
+
   async function figure(payload) {
-    if (!payload) return slots.figure.replaceChildren();
+    if (!payload) {
+      slots.figure.payload = null;
+      return slots.figure.replaceChildren();
+    }
     const img = slots.figure.querySelector("img") || h("img");
     const width = Math.round(slots.figure.clientWidth || 460);
     try {
-      const drawn = await actions.figure(payload, Math.min(900, Math.max(320, width)));
+      slots.figure.drawnFor = Math.min(900, Math.max(320, width));
+      const drawn = await actions.figure(payload, slots.figure.drawnFor);
       img.src = drawn.data_url;
       img.alt = drawn.description;
       if (!img.isConnected) {
@@ -437,21 +613,31 @@ export function turnView(turn, sheet, actions) {
   }
 
   function show(s) {
-    slots.headline.replaceChildren(headline(s) || "", s.doubts?.length
-      ? section(t("doubts"), null, h("ul.warnings", s.doubts.map((d) => h("li", t(d))))) : "");
+    now = s;
+    const tops = standing(s, turn, headline(s, turn.user_prompt));
+    const rest = (s.doubts || []).filter(([, d]) => !tops.some((top) => top.textContent.includes(t(d))));
+    slots.headline.replaceChildren(...tops, rest.length
+      ? section(t("doubts"), null, h("ul.warnings", rest.map(([, d]) => h("li", t(d))))) : "");
     if (!compared) {
       const reply = turn.assistant_reply?.trim();
-      slots.text.replaceChildren(reply ? explanation(reply, s.check?.marks, before) : h("p.note", t("noExplanation")));
-      slots.check.replaceChildren(numberCheck(s.check, before, () => actions.rewrite(), s.edited && verdicts(s.results) !== explained));
+      slots.text.replaceChildren(...(reply ? [explanation(reply, s.check?.marks, before), copyButton(reply, "copyAnswer"), ...otherAnswer(s)]
+        : [h("p.note", sourceOf(turn.process_log) || t(statusOf() === "status_thought" ? "noAnswer" : commands.length ? "byCommand" : "noExplanation")),
+          commands.length ? h("button.link", { type: "button", onclick: () => actions.rewrite() }, t("writeIt")) : ""]));
+      slots.check.replaceChildren(!s.commands.length ? aloneCheck(s.check, s.can_check && (() => actions.check())) : numberCheck(reply && s.check, before, () => actions.rewrite(), s.edited && verdicts(s.results) !== explained, s.doubts?.length > 0));
     }
-    if (packs.length) slots.logic.replaceChildren(...logicResult(s));
+    if (packs.length) {
+      slots.logic.replaceChildren(...logicResult(s));
+      slots.measures.replaceChildren(...measures(s));
+    }
     outputs.forEach((f) => f(s));
     original.hidden = !s.edited;
-    Promise.all([figure(s.figure), drawing(s.drawing)]).then(() => {
-      const empty = !right.querySelector("section");
-      right.hidden = empty;
-      body.classList.toggle("plain", empty);
-    });
+    // The columns go first, so that the plot is drawn for the width that it gets.
+    right.hidden = !s.figure && !s.drawing && !slots.logic?.childElementCount;
+    tables.hidden = !tables.querySelector("section");
+    body.classList.toggle("plain", right.hidden && tables.hidden);
+    body.classList.toggle("three", !right.hidden && !tables.hidden);
+    figure(s.figure);
+    drawing(s.drawing);
   }
 
   requestAnimationFrame(() => show(sheet));

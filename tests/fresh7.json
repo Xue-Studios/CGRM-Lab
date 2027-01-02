@@ -1,0 +1,182 @@
+[
+ {
+  "id": "n-lens-es",
+  "question": "Con una lente enfoco una vela. Distancia de la vela a la lente: p = 15, 20, 30, 40, 60 cm. Distancia de la lente a la imagen: q = 30.2, 20.1, 14.9, 13.4, 12.1 cm. Ajusta una recta a 1/q frente a 1/p. ¿Qué distancia focal tiene la lente?",
+  "op": "eval",
+  "by_hand": "10.042 cm"
+ },
+ {
+  "id": "n-gas-en",
+  "question": "I press the air in a syringe at 295 K. V = 10, 15, 20, 30, 40 mL and P = 245.1, 163.6, 122.4, 81.9, 61.2 kPa. Fit a line to P against 1/V. How many moles of gas are in the syringe?",
+  "op": "eval",
+  "by_hand": "9.9939e-04 mol (through 0 9.9951e-04)"
+ },
+ {
+  "id": "n-tube-es",
+  "question": "Un tubo cerrado por un extremo resuena con un diapasón de 500 Hz cuando su largo es un número impar de cuartos de onda:\nn\tLt (cm)\n1\t17.1\n3\t51.6\n5\t86.0\n7\t120.4\nAjusta una recta a Lt frente a n y calcula la velocidad del sonido. Dibuja también la recta.",
+  "op": "eval",
+  "by_hand": "344.30 m/s (through 0 343.98)"
+ },
+ {
+  "id": "n-photo-en",
+  "question": "Light of frequency f frees electrons from a metal, and a voltage Vs stops them. f = 550, 600, 650, 700, 750 THz and Vs = 0.27, 0.49, 0.69, 0.90, 1.11 V. Fit a line to Vs against f. What value of Planck's constant does it give, in J*s?",
+  "op": "eval",
+  "by_hand": "6.6971e-34 J s"
+ },
+ {
+  "id": "n-react-es",
+  "question": "Mi tiempo de reacción en ocho intentos: 0.214, 0.198, 0.231, 0.207, 0.222, 0.195, 0.219 y 0.210 s. ¿Cuáles son la media y la desviación típica de la muestra?",
+  "op": "eval",
+  "by_hand": "0.2120 s and 0.01212 s"
+ },
+ {
+  "id": "n-heat-en",
+  "question": "I warm 0.25 kg of water with a small heater. Rise in temperature: dT = 5, 10, 15, 20, 25 K. Energy used: En = 5.3, 10.4, 15.8, 20.9, 26.2 kJ. Fit a line to En against dT. What specific heat does the water have?",
+  "op": "eval",
+  "by_hand": "4184.0 J/(kg K) (through 0 4190.5)"
+ },
+ {
+  "id": "n-made-en",
+  "question": "A made-up law says w = a/r + b. My data, without units: r = 1, 2, 4, 5, 10 and w = 9.1, 5.6, 3.8, 3.5, 2.7. Get a and b from a line and draw it.",
+  "op": "eval",
+  "by_hand": "a = 7.0747, b = 2.0394"
+ },
+ {
+  "id": "n-show-es",
+  "question": "Haz una gráfica de la altura de la marea frente a la hora: h = 0, 2, 4, 6, 8, 10, 12 h; marea = 1.2, 2.1, 3.4, 3.9, 3.0, 1.8, 1.1 m.",
+  "op": "figure",
+  "by_hand": "a plot of marea (up) against h; the model alone can't"
+ },
+ {
+  "id": "n-jet-en",
+  "question": "Water leaves a hole at the bottom of a tank. Depth of water over the hole: d = 0.1, 0.2, 0.3, 0.4, 0.5 m. Speed of the jet: v = 1.38, 1.96, 2.41, 2.78, 3.11 m/s. Fit a line to v**2 against d. What value of g does it give?",
+  "op": "eval",
+  "by_hand": "9.7111 m/s2 (through 0 9.6624)"
+ },
+ {
+  "id": "c-cubic-en",
+  "question": "Plot y = x*(6 - x)**2 for x from 0 to 6. Where is it highest, and how high is it there?",
+  "op": "figure",
+  "by_hand": "x = 2, y = 32"
+ },
+ {
+  "id": "c-damped-es",
+  "question": "Dibuja f = 3*cos(2*x)*exp(-x/4) para x entre 0 y 10. ¿Cuánto vale f en x = 5?",
+  "op": "figure",
+  "by_hand": "-0.72119"
+ },
+ {
+  "id": "c-low-en",
+  "question": "Draw y = x**3 - 6*x for x from 0 to 3. What is its lowest value?",
+  "op": "figure",
+  "by_hand": "-5.6569 at x = 1.4142"
+ },
+ {
+  "id": "c-cap-es",
+  "question": "Un condensador de 47 uF cargado a 12 V se descarga por una resistencia de 10 kohm. Dibuja su voltaje durante 2 s. ¿Cuándo baja a 3 V?",
+  "op": "figure",
+  "by_hand": "0.6516 s"
+ },
+ {
+  "id": "c-car-en",
+  "question": "A car going at 25 m/s brakes at 5 m/s^2. Plot its speed for 5 s. How fast is it going after 2 s?",
+  "op": "figure",
+  "by_hand": "15 m/s"
+ },
+ {
+  "id": "c-dose-es",
+  "question": "Tomo 80 mg de una medicina, y cada 6 horas queda la mitad en la sangre. Dibuja la cantidad durante 24 horas. ¿Cuánta queda a las 10 horas?",
+  "op": "figure",
+  "by_hand": "25.198 mg"
+ },
+ {
+  "id": "c-power-en",
+  "question": "A 12 V battery has 2 ohm inside. Plot the power that it gives to a resistor, for resistors from 0.5 ohm to 10 ohm. Which resistor gets the most power?",
+  "op": "figure",
+  "by_hand": "2 ohm (18 W)"
+ },
+ {
+  "id": "c-three-es",
+  "question": "Dibuja y = sin(x) + sin(3*x)/3 + sin(5*x)/5 para x de 0 a 12.",
+  "op": "figure",
+  "by_hand": "the curve; the model alone can't"
+ },
+ {
+  "id": "p-box-es",
+  "question": "Haz en 3D una caja abierta por arriba, de 80 x 50 x 40 mm por fuera, con paredes y fondo de 3 mm. ¿Cuántos cm3 de material lleva?",
+  "op": "solid",
+  "by_hand": "39.528 cm3"
+ },
+ {
+  "id": "p-disc-en",
+  "question": "Model in 3D a brass disc 50 mm across and 4 mm thick, with four 6 mm holes spread evenly on a circle of 34 mm diameter. What is its mass?",
+  "op": "solid",
+  "by_hand": "7.4016 cm3, 62.9 g (8.4 to 8.73 g/cm3)"
+ },
+ {
+  "id": "p-cam-es",
+  "question": "Haz en 3D un cilindro de aluminio de 40 mm de diámetro y 60 mm de alto, con un agujero de 10 mm de diámetro que lo atraviesa de arriba abajo a 10 mm del eje. ¿Cuánto pesa?",
+  "op": "solid",
+  "by_hand": "190.9 g"
+ },
+ {
+  "id": "p-post-en",
+  "question": "Make in 3D a round post 20 mm wide and 50 mm tall standing on the middle of a square plate of 60 x 60 x 5 mm. What is the volume of the whole thing in cm3?",
+  "op": "solid",
+  "by_hand": "33.708 cm3"
+ },
+ {
+  "id": "p-table-es",
+  "question": "Haz en 3D una mesita: un tablero de 100 x 60 x 5 mm con cuatro patas redondas de 8 mm de diámetro y 40 mm de alto, una en cada esquina. ¿Cuántos cm3 tiene en total?",
+  "op": "solid",
+  "by_hand": "38.042 cm3"
+ },
+ {
+  "id": "s-chord-es",
+  "question": "Haz el sonido de un acorde de 262, 330 y 392 Hz durante 2 s. ¿Cuántos milisegundos dura una vibración de la nota más grave?",
+  "op": "audio",
+  "by_hand": "3.817 ms"
+ },
+ {
+  "id": "s-count-en",
+  "question": "Make a steady tone of 440 Hz for 1.5 s. How many full vibrations are in it?",
+  "op": "audio",
+  "by_hand": "660"
+ },
+ {
+  "id": "s-fade-es",
+  "question": "Haz un tono de 880 Hz que se apague poco a poco en 2 s. ¿Qué longitud de onda tiene en el aire, a 343 m/s?",
+  "op": "audio",
+  "by_hand": "0.3898 m"
+ },
+ {
+  "id": "s-rise-en",
+  "question": "Make a tone that rises steadily from 200 Hz to 1600 Hz in 4 s, by the same number of hertz each second. What frequency does it have after 1 s?",
+  "op": "audio",
+  "by_hand": "550 Hz"
+ },
+ {
+  "id": "s-hum-es",
+  "question": "Haz dos segundos de un zumbido de 50 Hz con su tercer armónico a la mitad de volumen. ¿Qué frecuencia tiene ese armónico?",
+  "op": "audio",
+  "by_hand": "150 Hz"
+ },
+ {
+  "id": "o-flour-en",
+  "question": "A recipe for 4 people uses 350 g of flour. How much do I need for 10 people?",
+  "op": "none",
+  "by_hand": "875 g"
+ },
+ {
+  "id": "o-oros-es",
+  "question": "De una baraja española de 40 cartas, con 10 oros, saco dos sin devolver la primera. ¿Qué probabilidad hay de que las dos sean oros?",
+  "op": "none",
+  "by_hand": "3/52 = 0.0577"
+ },
+ {
+  "id": "o-coat-en",
+  "question": "A coat has 30% off, and the till takes another 10% off the reduced price. I pay 94.50 euros. What was the first price?",
+  "op": "none",
+  "by_hand": "150 euros"
+ }
+]

@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::backpack::{four, with_numbers, Answer, Backpack, Doubt, Field, Refusal, Table, Tone, Values, View, Warning};
 use crate::media::{file_name, keep, Kind};
+use crate::numbers::{lengths_in_mm, scan};
 
 const WORDS: &[&str] = &[
     "3d", "stl", "glb", "bracket", "flange", "brida", "spur gear", "engranaje", "heatsink", "heat sink", "disipador",
@@ -79,14 +80,21 @@ impl Backpack for SolidPack {
         Duration::from_secs(30)
     }
 
-    fn doubt(&self, command: &Value, _: &Value, question: &str) -> Option<Doubt> {
-        doubt(command, question)
+    fn doubt(&self, command: &Value, result: &Value, question: &str) -> Option<Doubt> {
+        nothing_out(&command["root"], result)
+            .or_else(|| off_center(&command["root"], question))
+            .or_else(|| walls(&command["root"], question))
+            .or_else(|| doubt(command, question))
+            .or_else(|| through(&command["root"], question))
+            .or_else(|| wrong_size(&command["root"], result, question))
+            .or_else(|| assembly_contact(command, result, question))
     }
 
     fn run(&self, command: &Value) -> Result<Answer, Refusal> {
-        let refuse = |error: String| Refusal { error, usage: Some(USAGE) };
         let mut whole = with_numbers(command, TEXTS);
         long_form(&mut whole);
+        let is_assembly = whole.get("parts").is_some();
+        let refuse = |error: String| Refusal { error, usage: Some(if is_assembly { PIN.1 } else { USAGE }) };
         let mut fields = whole.as_object().cloned().ok_or_else(|| refuse("The command is not an object.".into()))?;
         fields.remove("op");
         let mut warnings = Vec::new();
@@ -94,7 +102,14 @@ impl Backpack for SolidPack {
             fields.insert("resolution".into(), json!(FINEST_ASSEMBLY));
             warnings.push(Warning { key: "solid_grid", text: format!("The grid was lowered to {FINEST_ASSEMBLY}, the finest for several parts.") });
         }
-        let mut spec: Scene3DSpec = serde_json::from_value(Value::Object(fields)).map_err(|e| refuse(e.to_string()))?;
+        let mut spec: Scene3DSpec = serde_json::from_value(Value::Object(fields)).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("unknown field `material`") || msg.contains("unknown field `root`") {
+                refuse("A shape inside \"root\" cannot have \"material\" or \"root\". Put \"material\" and \"root\" on each part directly inside top-level \"parts\": [{\"name\":...,\"material\":...,\"root\":{...}}, {\"name\":...,\"material\":...,\"root\":{...}}].".into())
+            } else {
+                refuse(msg)
+            }
+        })?;
         // The engine says which grid a thin plate needs, and a model only gets lost with it.
         let mut built = build_scene(&spec, true);
         while let Some(resolution) = built.as_ref().err().and_then(|e| finer(e)).filter(|r| *r > spec.resolution) {
@@ -129,6 +144,12 @@ impl Backpack for SolidPack {
         let mut result = result_of(d);
         result["verdict"] = json!(verdict);
         result["means"] = json!(says);
+        // A model that only got the measures of the whole said that its piece had no hole.
+        let fields = fields_of(command);
+        let holes: Vec<String> = fields.iter().filter(|f| f.of.contains("hole ")).map(|f| format!("{} {}: {}", f.of, f.label.replace('_', " "), f.value)).collect();
+        if !holes.is_empty() {
+            result["taken_out_in_mm"] = json!(holes);
+        }
         result["warnings"] = warnings.iter().map(|w| w.text.as_str()).collect();
         let view = View {
             pack: "solid",
@@ -141,8 +162,7 @@ impl Backpack for SolidPack {
                 (_, true) => Tone::Holds,
                 _ => Tone::Unknown,
             },
-            main: Some(("mass", four(d.estimated_mass_g).to_string(), "g")),
-            fields: fields_of(command),
+            fields,
             values: vec![measured(d)],
             steps: Vec::new(),
             table: d.assembly.as_ref().map(|a| Table {
@@ -163,6 +183,69 @@ impl Backpack for SolidPack {
     }
 }
 
+/// Extracts sibling part objects (`{name/material, root}`) that were accidentally pulled into a shape's `children`
+/// when a small model dropped a closing `]` before the next part in `"parts"`.
+fn pull_nested_parts(node: &mut Value, lifted: &mut Vec<Value>) {
+    match node {
+        Value::Array(items) => items.iter_mut().for_each(|n| pull_nested_parts(n, lifted)),
+        Value::Object(fields) => {
+            if let Some(Value::Array(kids)) = fields.get_mut("children") {
+                let mut keep = Vec::with_capacity(kids.len());
+                for mut k in std::mem::take(kids) {
+                    if k.get("root").is_some() && (k.get("material").is_some() || k.get("name").is_some()) {
+                        pull_nested_parts(&mut k, lifted);
+                        lifted.push(k);
+                    } else {
+                        pull_nested_parts(&mut k, lifted);
+                        keep.push(k);
+                    }
+                }
+                *kids = keep;
+            }
+            for (key, val) in fields.iter_mut() {
+                if key != "children" {
+                    pull_nested_parts(val, lifted);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pure geometric contact check for stacked or joined multi-part assemblies using CGRM-3D's exact `contacts` gaps.
+fn assembly_contact(_command: &Value, result: &Value, question: &str) -> Option<Doubt> {
+    if result["parts"].as_array().is_none_or(|p| p.len() < 2) {
+        return None;
+    }
+    let low = question.to_lowercase();
+    const FIT_CHECK: &[&str] = &["fit", "encaja", "cabe", "collid", "choca", "colision", "clearance", "holgura"];
+    if FIT_CHECK.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    const JOINED: &[&str] = &["on top", "resting on", "stacked", "mounted on", "welded on", "encima", "apilad", "sobre", "montad", "soldad"];
+    if !JOINED.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let contacts = result["contacts"].as_array()?;
+    if let Some(hit) = contacts.iter().find(|c| c["contact"] == "collision") {
+        let a = hit["parts"][0].as_str().unwrap_or("part 1");
+        let b = hit["parts"][1].as_str().unwrap_or("part 2");
+        let gap = hit["gap"]["value"].as_f64().unwrap_or(0.0);
+        return Some(Doubt {
+            key: "doubt_through",
+            text: format!("The parts '{a}' and '{b}' collide (overlap {gap:.2} mm). Every shape is centered at y = 0, so a base of height H1 at y = H1/2 spans [0, H1], and a part of height H2 resting on top of it has its center at y = H1 + H2/2."),
+        });
+    }
+    if !contacts.is_empty() && contacts.iter().all(|c| c["contact"] == "clearance" && c["gap"]["value"].as_f64().is_some_and(|g| g > 0.5)) {
+        let gap = contacts.iter().filter_map(|c| c["gap"]["value"].as_f64()).fold(f64::INFINITY, f64::min);
+        return Some(Doubt {
+            key: "doubt_gap",
+            text: format!("The parts do not touch: they are separated by a {gap:.2} mm gap. Every shape is centered at y = 0, so a base of height H1 at y = H1/2 spans [0, H1], and a part of height H2 resting on top of it has its center at y = H1 + H2/2."),
+        });
+    }
+    None
+}
+
 /// The grid that the engine asks for: "... Use resolution 92."
 fn finer(error: &str) -> Option<usize> {
     let (_, after) = error.split_once("Use resolution ")?;
@@ -181,7 +264,8 @@ fn doubt(command: &Value, question: &str) -> Option<Doubt> {
     let mut command = command.clone();
     long_form(&mut command);
     let (mut materials, mut takes_out, mut through) = (Vec::new(), false, None);
-    look(&command, &mut materials, &mut takes_out, &mut through);
+    let edge = ["slot", "notch", "groove", "ranura", "muesca"].into_iter().any(word);
+    look(&command, &mut materials, &mut takes_out, &mut through, edge);
 
     if let Some(hollow) = HOLLOW.iter().find(|w| word(w)).filter(|_| !takes_out) {
         let text = format!("The question has something hollow (\"{hollow}\"), and no \"subtract\" takes anything out: take the hole or the inside out of its piece.");
@@ -192,27 +276,216 @@ fn doubt(command: &Value, question: &str) -> Option<Doubt> {
         let text = format!("The material {wrong} is not in the question, which says {}.", named.join(", "));
         return Some(Doubt { key: "doubt_material", text });
     }
-    through.map(|text| Doubt { key: "doubt_halfway", text })
+    // What an open box holds stops at its bottom, and so does a pocket — unless the question explicitly asks for a through-hole.
+    const STOPS: &[&str] = &["open", "abierta", "abierto", "pocket", "cavity", "cavidad", "blind", "ciego", "deep", "hondo", "profundo", "profundidad", "depth", "fondo", "bottom", "cup", "taza", "vaso", "bowl", "cuenco"];
+    let explicit_through = low.contains("through") || low.contains("pasante") || low.contains("atraviesa");
+    through.filter(|text| !(text.starts_with("A hole goes") && !explicit_through && STOPS.iter().any(|w| word(w)))).map(|text| {
+        // Coder 7B and Qwen3.5 4B moved the inside of a closed box by its wall, as if a piece started in its corner.
+        if ["closed", "cerrada", "cerrado"].into_iter().any(word) {
+            let text = "My question says closed, and the inside comes out on one side. Every box and cylinder is already centered in 0, so a closed piece takes its inside out with no translate: the same center, and two walls less in each size.".to_string();
+            return Doubt { key: "doubt_closed", text };
+        }
+        Doubt { key: "doubt_halfway", text }
+    })
+}
+
+/// The sizes that a question gives together, "80 x 50 mm" or "100 x 70 x 8 mm", in mm.
+fn sizes(question: &str) -> Vec<f64> {
+    let low = question.to_lowercase().replace('×', "x").replace(" by ", " x ").replace(" por ", " x ");
+    let words: Vec<&str> = low.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ':' | ';')).filter(|w| !w.is_empty()).collect();
+    for i in 0..words.len() {
+        let mut out = Vec::new();
+        let mut j = i;
+        while let Some(n) = words.get(j).and_then(|w| w.trim_end_matches(',').parse::<f64>().ok()) {
+            out.push(n);
+            if words.get(j + 1) != Some(&"x") {
+                j += 1;
+                break;
+            }
+            j += 2;
+        }
+        let unit = match words.get(j).map(|w| w.trim_end_matches([',', '.', '?'])) {
+            Some("mm") => 1.0,
+            Some("cm") => 10.0,
+            Some("m") => 1000.0,
+            _ => continue,
+        };
+        if out.len() > 1 {
+            return out.into_iter().map(|n| n * unit).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// A table whose legs stick out isn't the one of the question: the first sizes of a question are the ones of the whole.
+fn wrong_size(root: &Value, result: &Value, question: &str) -> Option<Doubt> {
+    // A table has the sizes of its top, and legs besides.
+    let mut asked = sizes(question);
+    asked.sort_by(f64::total_cmp);
+    let has_them = |n: &Value| {
+        let mut own = extent(n).map_or(Vec::new(), |(_, size)| size.to_vec());
+        own.sort_by(f64::total_cmp);
+        own.len() == asked.len() && own.iter().zip(&asked).all(|(a, b)| (a - b).abs() <= 0.01 * b)
+    };
+    if root["op"] == "union" && root["children"].as_array().is_some_and(|c| c.len() > 1 && c.iter().any(has_them)) {
+        return None;
+    }
+    let mut whole: Vec<f64> = result["size_xyz"]["value"].as_array()?.iter().filter_map(Value::as_f64).collect();
+    let said = whole.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" x ");
+    for size in sizes(question) {
+        let Some(i) = whole.iter().position(|w| (w - size).abs() <= 0.01 * size) else {
+            let text = format!("My question says {size} mm, and the whole piece measures {said} mm. The translate of a part moves its center, so a part at the edge of a piece goes half of its own size inside.");
+            return Some(Doubt { key: "doubt_size", text });
+        };
+        whole.remove(i);
+    }
+    None
+}
+
+/// The middle and the size of an upright part.
+fn extent(n: &Value) -> Option<([f64; 3], [f64; 3])> {
+    if n["rotate_deg"].as_array().is_some_and(|r| r.iter().any(|v| v.as_f64() != Some(0.0))) {
+        return None;
+    }
+    let wide = n["diameter"].as_f64().or(n["radius"].as_f64().map(|r| 2.0 * r));
+    let size = match n["op"].as_str()? {
+        "box" => [n["size"][0].as_f64()?, n["size"][1].as_f64()?, n["size"][2].as_f64()?],
+        "cylinder" => [wide?, n["height"].as_f64()?, wide?],
+        _ => return None,
+    };
+    Some(([0, 1, 2].map(|i| n["translate"][i].as_f64().unwrap_or(0.0)), size))
+}
+
+/// A frame or a tube whose inside isn't in its middle.
+fn off_center(root: &Value, question: &str) -> Option<Doubt> {
+    let low = question.to_lowercase();
+    let said = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    if !said(&["inside", "inner", "por dentro", "interior"]) || !said(&["outside", "outer", "por fuera", "exterior"]) {
+        return None;
+    }
+    let [piece, hole] = root["children"].as_array().filter(|_| root["op"] == "subtract")?.as_slice() else { return None };
+    let ((a, _), (b, _)) = (extent(piece)?, extent(hole)?);
+    let off = [0, 2].iter().any(|k| (a[*k] - b[*k]).abs() > 1e-6);
+    off.then(|| Doubt { key: "doubt_off_center", text: "The inside is not in the middle of the piece. Every shape is already centered in 0, so take the inside out with no translate.".to_string() })
+}
+
+/// Holes that miss their piece: four of them on a circle of 34 mm, with its diameter where the radius goes.
+fn nothing_out(root: &Value, result: &Value) -> Option<Doubt> {
+    let first = root["children"].as_array().filter(|c| root["op"] == "subtract" && c.len() > 1)?.first()?;
+    let (_, size) = extent(first)?;
+    let round = if first["op"] == "cylinder" { std::f64::consts::FRAC_PI_4 } else { 1.0 };
+    let whole = round * size.iter().product::<f64>() / 1000.0;
+    let left = result["volume"]["value"].as_f64().filter(|_| result["volume"]["unit"] == "cm^3")?;
+    ((left / whole - 1.0).abs() < 1e-3).then(|| Doubt {
+        key: "doubt_nothing_out",
+        text: format!("The holes take nothing out: the piece still has all of its {left:.3} cm^3. They are outside of it or lie along another axis. In a polar_array, array_radius is half of the diameter of the circle, and holes that go down have \"axis\":\"y\"."),
+    })
+}
+
+/// A hollow box whose walls don't measure what the question says. Lab works out the inner one.
+fn walls(root: &Value, question: &str) -> Option<Doubt> {
+    let low = question.to_lowercase();
+    let [long, deep, tall] = sizes(question)[..] else { return None };
+    let at = ["pared", "wall"].iter().find_map(|w| low.find(w))?;
+    // "con paredes y fondo de 3 mm", or "with 3 mm walls"
+    let number = |words: Vec<&str>| words.windows(2).find(|w| w[1].trim_end_matches([',', '.', '?']) == "mm").and_then(|w| w[0].parse::<f64>().ok());
+    let wall = number(low[at..].split_whitespace().take(8).collect()).or_else(|| {
+        let before: Vec<&str> = low[..at].split_whitespace().collect();
+        number(before[before.len().saturating_sub(2)..].to_vec())
+    })?;
+    if wall <= 0.0 || 2.0 * wall >= long.min(deep).min(tall) || !["box", "caja", "tray", "bandeja", "cajón", "cajon", "drawer"].iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let open = ["abierta", "sin tapa", "open", "no lid", "without a lid"].iter().any(|w| low.contains(w));
+    let inner = if open { [long - 2.0 * wall, tall, deep - 2.0 * wall] } else { [long - 2.0 * wall, tall - 2.0 * wall, deep - 2.0 * wall] };
+    let up = if open { wall } else { 0.0 };
+    // What is left of the outer box, whichever way round the model has it.
+    let want = long * deep * tall - if open { inner[0] * (tall - wall) * inner[2] } else { inner.iter().product::<f64>() };
+    let left = || {
+        let [outer, hole] = root["children"].as_array()?.as_slice() else { return None };
+        let ((a, big), (b, small)) = (extent(outer)?, extent(hole)?);
+        let cut: f64 = (0..3).map(|k| ((a[k] + big[k] / 2.0).min(b[k] + small[k] / 2.0) - (a[k] - big[k] / 2.0).max(b[k] - small[k] / 2.0)).max(0.0)).product();
+        let even = (0..3).filter(|k| (a[*k] - b[*k]).abs() < 1e-6).count() >= 2;
+        (root["op"] == "subtract" && even).then(|| big.iter().product::<f64>() - cut)
+    };
+    if root["op"] == "shell" || left().is_some_and(|v: f64| (v - want).abs() < 0.005 * want) {
+        return None;
+    }
+    let text = format!(
+        "The walls of this box don't measure {wall} mm. I worked it out, so write this root: {{\"op\":\"subtract\",\"children\":[{{\"op\":\"box\",\"size\":[{long},{tall},{deep}]}},{{\"op\":\"box\",\"size\":[{},{},{}],\"translate\":[0,{up},0]}}]}}",
+        inner[0], inner[1], inner[2]
+    );
+    Some(Doubt { key: "doubt_walls", text })
+}
+
+/// Parts that go through each other where one should stand on the other. Small models put the middle of a part where
+/// its end goes, and with the right place written out they copy it.
+fn through(root: &Value, question: &str) -> Option<Doubt> {
+    const CROSSED: &[&str] = &["cruz", "cross", "plus", "atravies", "through", "dentro", "inside", "pierc"];
+    let low = question.to_lowercase();
+    if root["op"] != "union" || CROSSED.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let (first, rest) = root["children"].as_array()?.split_first()?;
+    let (at, size) = extent(first)?;
+    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+    let mut places = Vec::new();
+    for (i, part) in rest.iter().enumerate() {
+        let Some((mut p, s)) = extent(part) else { continue };
+        let meets = (0..3).all(|k| (p[k] - at[k]).abs() + 1e-6 < (size[k] + s[k]) / 2.0);
+        // A leg in the corner of a top has its middle half of its own width inside.
+        let mut out = false;
+        for k in [0, 2] {
+            let most = (size[k] - s[k]) / 2.0;
+            let off = p[k] - at[k];
+            if most > 0.0 && off.abs() > most + 1e-6 && off.abs() <= size[k] / 2.0 + 1e-6 {
+                p[k] = at[k] + most * off.signum();
+                out = true;
+            }
+        }
+        let n = i + 2;
+        let [x, y, z] = p.map(round);
+        if !meets {
+            if out {
+                places.push(format!("part {n} at the edge of part 1 and not beyond has \"translate\":[{x},{y},{z}]"));
+            }
+            continue;
+        }
+        let (up, down) = (round(at[1] + (size[1] + s[1]) / 2.0), round(at[1] - (size[1] + s[1]) / 2.0));
+        if (s[1] - size[1]).abs() < 1e-6 && (y - at[1]).abs() < 1e-6 {
+            let (side, front) = (round((size[0] + s[0]) / 2.0), round((size[2] + s[2]) / 2.0));
+            places.push(format!("part {n} beside part 1 has x = {side} or -{side}, or z = {front} or -{front}"));
+        } else if y > at[1] + 1e-6 {
+            places.push(format!("part {n} on part 1 has \"translate\":[{x},{up},{z}]"));
+        } else if y < at[1] - 1e-6 {
+            places.push(format!("part {n} under part 1 has \"translate\":[{x},{down},{z}]"));
+        } else {
+            // Two places to choose from, and a small model put two legs under the table and two on it.
+            let (place, h) = if ["leg", "pata", "feet"].iter().any(|w| low.contains(w)) { ("under", down) } else { ("on", up) };
+            places.push(format!("part {n} {place} part 1 has \"translate\":[{x},{h},{z}]"));
+        }
+    }
+    (!places.is_empty()).then(|| Doubt { key: "doubt_through", text: format!("The parts go through each other or stick out. I worked out their places: {}.", places.join("; ")) })
 }
 
 /// Goes through a command: its materials, whether it takes something out, and the first hole that stops halfway.
-fn look(node: &Value, materials: &mut Vec<String>, takes_out: &mut bool, halfway: &mut Option<String>) {
+fn look(node: &Value, materials: &mut Vec<String>, takes_out: &mut bool, halfway: &mut Option<String>, edge: bool) {
     match node {
-        Value::Array(items) => items.iter().for_each(|n| look(n, materials, takes_out, halfway)),
+        Value::Array(items) => items.iter().for_each(|n| look(n, materials, takes_out, halfway, edge)),
         Value::Object(fields) => {
             materials.extend(node["material"].as_str().map(str::to_string));
             *takes_out |= matches!(node["op"].as_str(), Some("subtract" | "shell"));
             if node["op"] == "subtract" && halfway.is_none() {
-                *halfway = stops_halfway(&node["children"]);
+                *halfway = stops_halfway(&node["children"], edge);
             }
-            fields.values().for_each(|n| look(n, materials, takes_out, halfway));
+            fields.values().for_each(|n| look(n, materials, takes_out, halfway, edge));
         }
         _ => {}
     }
 }
 
 /// Only for upright pieces and holes, which is how small models write them.
-fn stops_halfway(children: &Value) -> Option<String> {
+fn stops_halfway(children: &Value, edge: bool) -> Option<String> {
     let turned = |n: &Value| n["rotate_deg"].as_array().is_some_and(|r| r.iter().any(|v| v.as_f64() != Some(0.0)));
     let ends = |n: &Value| {
         let tall = n["height"].as_f64().or(n["size"][1].as_f64())?;
@@ -221,6 +494,15 @@ fn stops_halfway(children: &Value) -> Option<String> {
     };
     let (piece, holes) = children.as_array()?.split_first()?;
     let (bottom, top) = ends(piece)?;
+    // A piece that starts in a corner has its center at half of its size, and here every part is centered in 0.
+    let half = |n: &Value, axis: usize| n["size"][axis].as_f64().or(n["diameter"].as_f64()).or(n["radius"].as_f64().map(|r| 2.0 * r)).map(|s| s / 2.0);
+    let at = |n: &Value, axis: usize| n["translate"][axis].as_f64().unwrap_or(0.0);
+    let corner = holes.iter().filter(|h| !turned(h) && !turned(piece)).any(|h| {
+        [0, 2].iter().any(|axis| half(piece, *axis).is_some_and(|s| at(h, *axis) != 0.0 && (at(h, *axis) - at(piece, *axis)).abs() > s - 1e-6))
+    });
+    if corner && !edge {
+        return Some("The center of a hole is on the edge of its piece or beyond, so it comes out of its side. Every part is already centered in 0: a hole in the middle has no translate, and one near an edge goes inside by its own half.".to_string());
+    }
     holes.iter().filter(|h| h["op"] == "cylinder" || h["op"] == "box").find_map(|h| {
         let (from, to) = ends(h)?;
         let inside = |y: f64| y > bottom + 1e-6 && y < top - 1e-6;
@@ -246,6 +528,13 @@ fn known_as(material: &str) -> Option<&'static str> {
 
 /// Turns what models write into the engine's own form: a diameter, one child, or a move as an operation.
 fn long_form(node: &mut Value) {
+    if let Some(parts) = node.get_mut("parts").and_then(Value::as_array_mut) {
+        let mut lifted = Vec::new();
+        for part in parts.iter_mut() {
+            pull_nested_parts(part, &mut lifted);
+        }
+        parts.extend(lifted);
+    }
     match node {
         Value::Array(items) => items.iter_mut().for_each(long_form),
         Value::Object(fields) => {
@@ -324,30 +613,62 @@ fn measured(d: &GeometryDiagnostics) -> Values {
 }
 
 /// The measures of each shape, which the person can change to build the solid again.
+/// The measures and the material of a command that the question doesn't say, as paths in it. `before` has the solids of
+/// the questions before, whose measures a question such as "and in copper?" keeps.
+pub fn supposed(command: &Value, question: &str, earlier: &str, before: &[Value]) -> Vec<String> {
+    let said = lengths_in_mm(&scan(&question.replace("3D", " ").replace("3d", " ")));
+    let said_before = lengths_in_mm(&scan(earlier));
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+    let whole = with_numbers(command, TEXTS);
+    let kept = |path: &str| before.iter().any(|c| with_numbers(c, TEXTS).pointer(path).is_some_and(|v| Some(v) == whole.pointer(path)));
+    let given = |v: f64| {
+        let halves = || said.iter().flat_map(|a| [*a, a / 2.0, a * 2.0]);
+        halves().any(|a| same(a, v)) || said_before.iter().any(|a| same(*a, v)) || halves().any(|a| halves().any(|b| same(a + b, v) || same(a - b, v)))
+    };
+    let mut out: Vec<String> = fields_of(command)
+        .into_iter()
+        .filter(|f| f.number && !matches!(f.label, "count" | "array_radius"))
+        // How far a hole goes out of its piece is nobody's measure.
+        .filter(|f| said.is_empty() || !(f.of.contains("hole ") && matches!(f.label, "height" | "size_x" | "size_y" | "size_z")))
+        .filter(|f| f.value.parse().is_ok_and(|v: f64| !given(v)) && !kept(&f.path))
+        .map(|f| f.path)
+        .collect();
+    let names_one = |text: &str| {
+        let low = text.to_lowercase();
+        NAMES.iter().any(|(alias, _)| low.split(|c: char| !c.is_alphanumeric()).any(|w| w == *alias))
+    };
+    if !names_one(question) && (!out.is_empty() || !names_one(earlier)) {
+        out.push("/material".into());
+    }
+    out
+}
+
 fn fields_of(command: &Value) -> Vec<Field> {
     let mut out = Vec::new();
     match command["parts"].as_array() {
         Some(parts) => {
             for (i, part) in parts.iter().enumerate() {
-                shape(&part["root"], format!("/parts/{i}/root"), part["name"].as_str().unwrap_or(""), &mut HashMap::new(), &mut out);
+                shape(&part["root"], format!("/parts/{i}/root"), part["name"].as_str().unwrap_or(""), false, &mut HashMap::new(), &mut out);
             }
         }
-        None => shape(&command["root"], "/root".into(), "", &mut HashMap::new(), &mut out),
+        None => shape(&command["root"], "/root".into(), "", false, &mut HashMap::new(), &mut out),
     }
     out.truncate(MAX_FIELDS);
     out
 }
 
-fn shape(node: &Value, path: String, part: &str, seen: &mut HashMap<String, usize>, out: &mut Vec<Field>) {
+fn shape(node: &Value, path: String, part: &str, taken: bool, seen: &mut HashMap<String, usize>, out: &mut Vec<Field>) {
     const MEASURES: &[&str] = &[
         "diameter", "radius", "radius_bottom", "radius_top", "major_radius", "minor_radius", "height", "thickness", "count", "array_radius",
     ];
     let Some(op) = node["op"].as_str() else { return };
     let measures = || node.as_object().into_iter().flat_map(Map::keys).any(|k| k == "size" || MEASURES.contains(&k.as_str()));
     if measures() {
-        let n = seen.entry(op.to_string()).or_insert(0);
+        let name = if taken { "hole" } else { op };
+        let n = seen.entry(name.to_string()).or_insert(0);
         *n += 1;
-        let of = format!("{part} {} {n}", op.replace('_', " ")).trim().to_string();
+        let kind = op.replace('_', " ");
+        let of = if taken { format!("{part} hole {n} ({kind})") } else { format!("{part} {kind} {n}") }.trim().to_string();
         let mut add = |key: &str, label, v: &Value| {
             if let Some(n) = v.as_number() {
                 out.push(Field { path: format!("{path}/{key}"), label, of: of.clone(), value: n.to_string(), number: true, tone: None });
@@ -361,7 +682,7 @@ fn shape(node: &Value, path: String, part: &str, seen: &mut HashMap<String, usiz
         }
     }
     for (i, child) in node["children"].as_array().into_iter().flatten().enumerate() {
-        shape(child, format!("{path}/children/{i}"), part, seen, out);
+        shape(child, format!("{path}/children/{i}"), part, taken || (op == "subtract" && i > 0), seen, out);
     }
 }
 
@@ -385,8 +706,22 @@ mod tests {
         assert_eq!(a.view.media.iter().map(|m| m.label).collect::<Vec<_>>(), ["solid_views", "stl", "glb"]);
         let fields: Vec<_> = a.view.fields.iter().map(|f| (f.of.as_str(), f.path.as_str())).collect();
         assert_eq!(fields[0], ("box 1", "/root/children/0/size/0"));
-        assert_eq!(fields[3], ("cylinder 1", "/root/children/1/radius"));
+        assert_eq!(fields[3], ("hole 1 (cylinder)", "/root/children/1/radius"));
         assert!(a.view.fields.iter().all(|f| plate().pointer(&f.path).is_some()));
+    }
+
+    #[test]
+    fn a_measure_that_nobody_gave_is_told() {
+        let of = |command: &Value, question: &str| supposed(command, question, "", &[]);
+        assert_eq!(of(&plate(), "A PLA plate of 60 x 40 mm and 8 mm thick, with a hole of 10 mm."), Vec::<String>::new());
+        assert_eq!(of(&plate(), "A plate of 6 x 4 cm and 8 mm thick, with a hole of 10 mm."), ["/material"]);
+        let stool = json!({"op": "solid", "material": "steel_304", "root": {"op": "subtract", "children": [{"op": "cylinder", "diameter": 350, "height": 30}, {"op": "box", "size": [20, 40, 20]}]}});
+        let all = of(&stool, "Hazme un taburete normal en 3D");
+        assert!(all.contains(&"/root/children/0/diameter".to_string()) && all.contains(&"/root/children/1/size/0".to_string()) && all.contains(&"/material".to_string()), "{all:?}");
+        // The question before it gave them.
+        assert!(supposed(&plate(), "¿Y en cobre?", "Una placa de PLA de 60 x 40 x 8 mm con un agujero de 10 mm", &[plate()]).is_empty());
+        let a = SolidPack.run(&plate()).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(a.result["taken_out_in_mm"], json!(["hole 1 (cylinder) radius: 5", "hole 1 (cylinder) height: 20"]));
     }
 
     #[test]
@@ -460,6 +795,46 @@ mod tests {
         for wrong in [json!({"op": "solid"}), json!({"op": "solid", "root": {"op": "sphere", "width": 10}}), json!({"op": "solid", "root": {"op": "box", "size": [60, 0.01, 40]}})] {
             assert!(SolidPack.run(&wrong).unwrap_err().usage.is_some(), "{wrong}");
         }
+        let stray_mat = json!({
+            "op": "solid",
+            "parts": [{"name": "base", "material": "steel_304", "root": {"op": "box", "size": [60, 20, 40], "material": "aluminum_6061"}}]
+        });
+        let err = SolidPack.run(&stray_mat).unwrap_err();
+        assert!(err.error.contains("cannot have \"material\" or \"root\""), "{}", err.error);
+        assert!(err.usage.unwrap().contains("\"parts\""), "multi-part mistake should return a parts usage example");
+        // A sibling part pulled into `children` by a dropped `]` is cleanly hoisted back into `parts`.
+        let nested = json!({
+            "op": "solid",
+            "parts": [{
+                "name": "base",
+                "material": "steel_304",
+                "root": {
+                    "op": "subtract",
+                    "children": [
+                        {"op": "box", "size": [60, 20, 40]},
+                        {"op": "cylinder", "diameter": 10, "height": 30},
+                        {"name": "top", "material": "aluminum_6061", "root": {"op": "cylinder", "diameter": 20, "height": 20, "translate": [0, 20, 0]}}
+                    ]
+                }
+            }]
+        });
+        let built = SolidPack.run(&nested).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(built.result["parts"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn stacked_assembly_gap_and_collision_are_doubted() {
+        let q = "Build a steel base flange 20 mm thick and an aluminum cylinder resting on top of the flange. What is the total mass?";
+        let cmd = json!({"op": "solid", "parts": [{"name": "base", "material": "steel_304", "root": {"op": "box", "size": [200, 20, 100]}}, {"name": "cyl", "material": "aluminum_6061", "root": {"op": "cylinder", "diameter": 60, "height": 80}}]});
+        let parts = json!([{"name": "base"}, {"name": "cyl"}]);
+        let floating = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "clearance", "gap": {"value": 50.0, "unit": "mm"}}]});
+        let colliding = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "collision", "gap": {"value": -10.0, "unit": "mm"}}]});
+        let touching = json!({"parts": parts, "contacts": [{"parts": ["base", "cyl"], "contact": "touching", "gap": {"value": 0.0, "unit": "mm"}}]});
+        assert_eq!(assembly_contact(&cmd, &floating, q).map(|d| d.key), Some("doubt_gap"));
+        assert_eq!(assembly_contact(&cmd, &colliding, q).map(|d| d.key), Some("doubt_through"));
+        assert_eq!(assembly_contact(&cmd, &touching, q), None);
+        // Fit/clearance questions must not be doubted.
+        assert_eq!(assembly_contact(&cmd, &floating, "Does the cylinder fit on top with clearance?"), None);
     }
 
     #[test]
